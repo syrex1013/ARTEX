@@ -141,9 +141,14 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
-                      <Badge variant="outline" className={toneClasses[statusMeta("severity", d.severity).tone]}>
-                        {statusMeta("severity", d.severity).label}
-                      </Badge>
+                      {d.severity && (
+                        <Badge variant="outline" className={toneClasses[statusMeta("severity", d.severity).tone]}>
+                          {statusMeta("severity", d.severity).label}
+                        </Badge>
+                      )}
+                      {!d.event_kind.startsWith("finding_") && (
+                        <Badge variant="outline">{d.event_kind.replaceAll("_", " ")}</Badge>
+                      )}
                       <span className="truncate text-sm">{d.title || "(untitled)"}</span>
                       {d.event_kind === "finding_status_changed" && (
                         <Badge variant="outline" className="shrink-0">

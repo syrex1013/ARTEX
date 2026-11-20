@@ -72,7 +72,7 @@ const notificationDeliveryCols = `d.id, d.event_id, d.channel_id, d.state, d.att
 // snapshot + channel config. Rendering one message needs all three; querying them
 // separately would cost three round trips.
 const joinedDeliveryQuery = `SELECT ` + notificationDeliveryCols + `,
-       e.snapshot, e.kind, e.finding_id,
+       e.snapshot, e.kind, COALESCE(e.finding_id,0),
        c.id, c.name, c.kind, c.enabled, c.config, c.mode, c.filter, c.rate_per_min
 FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id

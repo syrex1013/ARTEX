@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -14,12 +14,15 @@ import {
   VERIFICATION_META,
 } from "@/app/(main)/function/findings/_components/findings-table";
 import { EngagementDiscussion } from "@/components/engagement-discussion";
+import { EngagementLoot } from "@/components/engagement-loot";
 import { type Engagement, useEngagement } from "@/components/engagement-provider";
 import { EngagementReports } from "@/components/engagement-reports";
+import { EngagementManagement } from "@/components/engagement-management";
 import { EngagementSettings } from "@/components/engagement-settings";
 import { FindingEvidenceEditor } from "@/components/finding-evidence-editor";
 import { StatusBadge, ToneDot } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskTemplateControls } from "@/components/task-template-controls";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -44,22 +47,22 @@ import {
   collaborationTime,
   type EngagementTask,
   engagementPath,
-  mutation,
   type SnapshotFinding,
 } from "@/lib/collaboration";
 import { statusMeta, toneDot } from "@/lib/status";
 import type { VerificationStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type View = "overview" | "tasks" | "findings" | "reports" | "discussion" | "settings";
+type View = "overview" | "tasks" | "findings" | "reports" | "discussion" | "settings" | "loot";
 // Reports and discussion keep their own sidebar routes so the active nav item follows the tab.
 const VIEW_ROUTES: Record<View, string> = {
   overview: "/engagements",
   tasks: "/engagements?tab=tasks",
   findings: "/engagements?tab=findings",
   reports: "/reports",
-  discussion: "/discussion",
+  discussion: "/engagements?tab=discussion",
   settings: "/engagements?tab=settings",
+  loot: "/engagements?tab=loot",
 };
 const VIEWS = Object.keys(VIEW_ROUTES) as View[];
 const TASK_STATUSES = ["created", "queued", "running", "paused", "done", "failed", "timeout"];
@@ -95,16 +98,15 @@ export function EngagementWorkspace({ view }: { view?: View }) {
 }
 
 function Workspace({ view }: { view?: View }) {
-  const { engagement, loading, error, reload, select } = useEngagement();
+  const { engagement, loading, error } = useEngagement();
   const user = useCurrentUser();
   const params = useSearchParams();
   const router = useRouter();
-  const [creating, setCreating] = useState(false);
   const tab = params.get("tab") as View | null;
   const active: View = view ?? (tab && VIEWS.includes(tab) ? tab : "overview");
   const isAdmin = user.role === "admin";
 
-  if (loading) return <p role="status">Loading engagements…</p>;
+  if (loading && !engagement) return <p role="status">Loading engagements…</p>;
   return (
     <div className="space-y-6">
       {error && (
@@ -127,15 +129,13 @@ function Workspace({ view }: { view?: View }) {
           </EmptyHeader>
           {isAdmin && (
             <EmptyContent>
-              <Button onClick={() => setCreating(true)}>
-                <PlusIcon /> New engagement
-              </Button>
+              <EngagementManagement />
             </EmptyContent>
           )}
         </Empty>
       ) : (
         <>
-          <EngagementHeader engagement={engagement} onCreate={isAdmin ? () => setCreating(true) : undefined} />
+          <EngagementHeader engagement={engagement} />
           <Tabs value={active} onValueChange={(value) => router.push(VIEW_ROUTES[value as View])}>
             <TabsList className="max-w-full justify-start overflow-x-auto">
               <TabsTrigger value="overview">Overview</TabsTrigger>
@@ -143,25 +143,18 @@ function Workspace({ view }: { view?: View }) {
               <TabsTrigger value="findings">Findings</TabsTrigger>
               <TabsTrigger value="reports">Reports</TabsTrigger>
               <TabsTrigger value="discussion">Discussion</TabsTrigger>
+              <TabsTrigger value="loot">Loot</TabsTrigger>
               <TabsTrigger value="settings">Settings</TabsTrigger>
             </TabsList>
             <EngagementContent key={engagement.id} engagement={engagement} active={active} />
           </Tabs>
         </>
       )}
-      <CreateEngagementDialog
-        open={creating}
-        onOpenChange={setCreating}
-        onCreated={(id) => {
-          select(id);
-          reload();
-        }}
-      />
     </div>
   );
 }
 
-function EngagementHeader({ engagement, onCreate }: { engagement: Engagement; onCreate?: () => void }) {
+function EngagementHeader({ engagement }: { engagement: Engagement }) {
   return (
     <header className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -182,11 +175,7 @@ function EngagementHeader({ engagement, onCreate }: { engagement: Engagement; on
           <Badge variant="outline" className="capitalize">
             You: {engagement.role}
           </Badge>
-          {onCreate && (
-            <Button size="sm" variant="outline" onClick={onCreate}>
-              <PlusIcon /> New engagement
-            </Button>
-          )}
+          <EngagementManagement />
         </div>
       </div>
       <TestingWindow starts={engagement.starts_on} ends={engagement.ends_on} />
@@ -257,6 +246,9 @@ function EngagementContent({ engagement, active }: { engagement: Engagement; act
       </TabsContent>
       <TabsContent value="discussion">
         <EngagementDiscussion id={id} />
+      </TabsContent>
+      <TabsContent value="loot">
+        {active === "loot" && <EngagementLoot id={id} role={role} />}
       </TabsContent>
       <TabsContent value="settings">
         <EngagementSettings id={id} editable={role === "manager"} />
@@ -697,6 +689,10 @@ function CreateEngagementTaskDialog({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [goal, setGoal] = useState("");
+  const [categoryID, setCategoryID] = useState<number | undefined>();
+  const [interceptRules, setInterceptRules] = useState<import("@/lib/types").AssetInterceptRuleInput[]>([]);
+  const [selectedTemplateID, setSelectedTemplateID] = useState<number | null>(null);
+  const portalContainer = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function create() {
@@ -708,10 +704,15 @@ function CreateEngagementTaskDialog({
         name: name.trim(),
         description: description.trim(),
         goal: goal.trim(),
+        categoryId: categoryID,
+        interceptRules,
       });
       setName("");
       setDescription("");
       setGoal("");
+      setCategoryID(undefined);
+      setInterceptRules([]);
+      setSelectedTemplateID(null);
       onOpenChange(false);
       toast.success(`Task #${task.id} created; it starts alongside the engagement's other tasks.`);
       onCreated();
@@ -723,7 +724,7 @@ function CreateEngagementTaskDialog({
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent ref={portalContainer} className="sm:max-w-lg">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -747,6 +748,21 @@ function CreateEngagementTaskDialog({
               placeholder="External surface recon"
             />
           </div>
+          <TaskTemplateControls
+            portalContainer={portalContainer}
+            description={description}
+            goal={goal}
+            categoryID={categoryID}
+            interceptRules={interceptRules}
+            selectedTemplateID={selectedTemplateID}
+            onSelectedTemplateIDChange={setSelectedTemplateID}
+            onApply={(template) => {
+              setDescription(template.description);
+              setGoal(template.goal);
+              setCategoryID(template.category_id ?? undefined);
+              setInterceptRules(template.intercept_rules ?? []);
+            }}
+          />
           <div className="space-y-2">
             <Label htmlFor="engagement-task-description">Description</Label>
             <Textarea
@@ -896,91 +912,5 @@ function FindingsTable({ id, editable }: { id: number; editable: boolean }) {
         pageSizeOptions={[25, 50, 100]}
       />
     </Card>
-  );
-}
-
-function CreateEngagementDialog({
-  open,
-  onOpenChange,
-  onCreated,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onCreated: (id: number) => void;
-}) {
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  async function create() {
-    setBusy(true);
-    setError("");
-    try {
-      const { id } = await mutation<{ id: number }>("/collab/engagements", "POST", {
-        name: name.trim(),
-        description: description.trim(),
-      });
-      setName("");
-      setDescription("");
-      onOpenChange(false);
-      onCreated(id);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void create();
-          }}
-          className="space-y-4"
-        >
-          <DialogHeader>
-            <DialogTitle>New engagement</DialogTitle>
-            <DialogDescription>You become its manager. Add members and dates in Settings afterwards.</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2">
-            <Label htmlFor="engagement-name">Name</Label>
-            <Input
-              id="engagement-name"
-              autoFocus
-              required
-              maxLength={200}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Acme external pentest, Q4"
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="engagement-description">Description</Label>
-            <Textarea
-              id="engagement-description"
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Scope, objectives and rules of engagement"
-            />
-          </div>
-          {error && (
-            <p role="alert" className="text-destructive text-sm">
-              {error}
-            </p>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy || !name.trim()}>
-              {busy ? "Creating…" : "Create engagement"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   );
 }

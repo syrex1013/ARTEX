@@ -9,6 +9,7 @@ export interface Task {
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;
   category_name?: string;
+  engagement_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;
   description: string;
@@ -968,6 +969,13 @@ export interface Settings {
 // NotificationFilter is a channel's filter conditions; all fields are optional, absent means no filtering.
 // The backend validates none of them: a malformed config counts as "matched" (better to over-push than to miss).
 export interface NotificationFilter {
+  events?: string[];
+  engagement_ids?: number[];
+  thread_ids?: number[];
+  task_statuses?: string[];
+  severities?: string[];
+  chat_contexts?: string[];
+  text?: string[];
   min_severity?: string; // "" | low | medium | high | critical
   task_ids?: number[]; // empty = no limit; non-empty requires overlap with the vulnerability's task
   asset_ids?: number[]; // empty = no limit; non-empty requires overlap with the vulnerability's anchored assets

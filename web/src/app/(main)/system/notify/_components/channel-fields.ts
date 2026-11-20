@@ -106,6 +106,13 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
       placeholder: "https://api.telegram.org",
       help: "Leave empty for the official URL; fill in when proxying a self-hosted Bot API",
     },
+    {
+      key: "message_template",
+      label: "Message template",
+      kind: "textarea",
+      placeholder: "{{event}}: {{summary}}\n{{link}}",
+      help: "Placeholders: {{event}}, {{event_id}}, {{engagement}}, {{engagement_id}}, {{task}}, {{task_id}}, {{thread}}, {{thread_id}}, {{context}}, {{actor}}, {{status}}, {{from_status}}, {{summary}}, {{link}}",
+    },
   ],
   email: [
     { key: "host", label: "SMTP server", kind: "text", placeholder: "smtp.example.com" },
@@ -150,6 +157,13 @@ export type ChannelForm = {
   taskIDsText: string;
   assetIDsText: string;
   onStatusChange: boolean;
+  eventsText: string;
+  engagementIDsText: string;
+  threadIDsText: string;
+  taskStatusesText: string;
+  severitiesText: string;
+  chatContextsText: string;
+  textText: string;
 };
 
 export const emptyForm = (kind: string): ChannelForm => ({
@@ -165,6 +179,13 @@ export const emptyForm = (kind: string): ChannelForm => ({
   taskIDsText: "",
   assetIDsText: "",
   onStatusChange: false,
+  eventsText: "",
+  engagementIDsText: "",
+  threadIDsText: "",
+  taskStatusesText: "",
+  severitiesText: "",
+  chatContextsText: "",
+  textText: "",
 });
 
 // parseKV parses a "KEY=VALUE per line" textarea.

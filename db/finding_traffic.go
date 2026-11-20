@@ -345,9 +345,10 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
 	}
+	var engagementID int64
 	if in.TaskID > 0 {
 		var expID int64
-		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
+		if err := tx.QueryRow(`SELECT exploration_id, engagement_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID, &engagementID); err != nil {
 			return nil, err
 		}
 		if expID != in.ExplorationID {
@@ -395,14 +396,16 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 	// A failure here is isolated on a savepoint and does not affect the finding
 	// write (see the function comment), so the return value is ignored.
 	RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
-		Kind:      notify.EventFindingCreated,
-		FindingID: out.FindingID,
-		TaskID:    in.TaskID,
-		VulnClass: in.VulnClass,
-		Name:      in.Name,
-		Severity:  in.Severity,
-		Summary:   in.Summary,
-		AssetIDs:  assets,
+		Kind:         notify.EventFindingCreated,
+		Actor:        in.Worker,
+		FindingID:    out.FindingID,
+		TaskID:       in.TaskID,
+		EngagementID: engagementID,
+		VulnClass:    in.VulnClass,
+		Name:         in.Name,
+		Severity:     in.Severity,
+		Summary:      in.Summary,
+		AssetIDs:     assets,
 	})
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err

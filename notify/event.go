@@ -13,6 +13,14 @@ package notify
 // low" content. As a bonus, fan-out and rendering do not need to JOIN the
 // findings/tasks/assets tables.
 type Snapshot struct {
+	EventID      int64  `json:"event_id,omitempty"`
+	EngagementID int64  `json:"engagement_id,omitempty"`
+	Engagement   string `json:"engagement,omitempty"`
+	Task         string `json:"task,omitempty"`
+	ThreadID     int64  `json:"thread_id,omitempty"`
+	Thread       string `json:"thread,omitempty"`
+	Context      string `json:"context,omitempty"`
+	Actor        string `json:"actor,omitempty"`
 	// Event kind: finding_created / finding_status_changed
 	Kind      string  `json:"kind"`
 	FindingID int64   `json:"finding_id"`
@@ -29,6 +37,7 @@ type Snapshot struct {
 
 // Item is a single vulnerability to be pushed, rendered by channels.
 type Item struct {
+	Event     Snapshot
 	FindingID int64
 	Name      string
 	VulnClass string

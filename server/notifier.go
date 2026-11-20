@@ -462,6 +462,22 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int, limits notify.Limits) (notify.Message, []*db.NotificationDelivery, error) {
 	items := make([]notify.Item, 0, len(deliveries))
 	included := make([]*db.NotificationDelivery, 0, len(deliveries))
+
+	// Pre-load credential secrets once per distinct engagement so chat-message
+	// redaction does not issue one query per item (up to MaxDigestBatchSize=500).
+	secretsByEng := map[int64][]string{}
+	for _, dl := range deliveries {
+		if snap, err := parseSnapshot(dl); err == nil && snap.Kind == notify.EventChatMessage {
+			if _, seen := secretsByEng[snap.EngagementID]; !seen {
+				secrets, err := n.loadSecrets(ctx, snap.EngagementID)
+				if err != nil {
+					return notify.Message{}, nil, err
+				}
+				secretsByEng[snap.EngagementID] = secrets
+			}
+		}
+	}
+
 	for _, dl := range deliveries {
 		snap, err := parseSnapshot(dl)
 		if err != nil {
@@ -471,7 +487,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 			log.Printf("[notify] skipping unparseable snapshot in digest batch delivery=%d: %v", dl.ID, err)
 			continue
 		}
-		item, err := n.itemFor(ctx, snap, baseURL)
+		item, err := n.itemForWithSecrets(ctx, snap, baseURL, secretsByEng[snap.EngagementID])
 		if err != nil {
 			return notify.Message{}, nil, err
 		}
@@ -490,9 +506,51 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 	}, included, nil
 }
 
+// loadSecrets fetches credential secrets for the engagement (or all if engagementID=0).
+// It fails closed: on error the delivery is retried rather than sent unredacted.
+// The result is never nil, so nil can mean "not preloaded" to itemForWithSecrets.
+func (n *Notifier) loadSecrets(ctx context.Context, engagementID int64) ([]string, error) {
+	rows, err := n.pg.QueryContext(ctx, `SELECT DISTINCT c.password FROM task_credentials c JOIN tasks t ON t.id=c.task_id WHERE c.password<>'' AND ($1::bigint=0 OR t.engagement_id=$1)`, engagementID)
+	if err != nil {
+		return nil, fmt.Errorf("load credentials for redaction engagement=%d: %w", engagementID, err)
+	}
+	defer rows.Close()
+	secrets := []string{}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, fmt.Errorf("scan credential for redaction: %w", err)
+		}
+		secrets = append(secrets, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read credentials for redaction engagement=%d: %w", engagementID, err)
+	}
+	return secrets, nil
+}
+
 // itemFor renders an event snapshot into a notification item, also resolving
 // asset names and the detail back-link.
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+	return n.itemForWithSecrets(ctx, snap, baseURL, nil)
+}
+
+// itemForWithSecrets is itemFor with pre-loaded credential secrets (nil = load on demand).
+func (n *Notifier) itemForWithSecrets(ctx context.Context, snap notify.Snapshot, baseURL string, secrets []string) (notify.Item, error) {
+	if snap.Kind == notify.EventChatMessage {
+		if secrets == nil {
+			var err error
+			if secrets, err = n.loadSecrets(ctx, snap.EngagementID); err != nil {
+				return notify.Item{}, err
+			}
+		}
+		snap.Summary = redactSource(snap.Summary, secrets)
+		snap.Name = redactSource(snap.Name, secrets)
+		snap.Actor = redactSource(snap.Actor, secrets)
+		snap.Thread = redactSource(snap.Thread, secrets)
+		snap.Engagement = redactSource(snap.Engagement, secrets)
+	}
+
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// Failing to resolve asset names must not block delivery: missing names is
@@ -501,6 +559,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		log.Printf("[notify] failed to resolve asset names finding=%d: %v", snap.FindingID, err)
 	}
 	item := notify.Item{
+		Event:      snap,
 		FindingID:  snap.FindingID,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
@@ -510,7 +569,14 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		FromStatus: snap.FromStatus,
 		ToStatus:   snap.ToStatus,
 	}
-	if baseURL != "" {
+	if baseURL != "" && snap.FindingID == 0 {
+		switch snap.Kind {
+		case notify.EventChatMessage:
+			item.DetailURL = baseURL + "/discussion"
+		default:
+			item.DetailURL = baseURL + "/engagements"
+		}
+	} else if baseURL != "" {
 		// The detail page route is in web/src/app/(main)/function/findings/detail/page.tsx;
 		// it reads the finding id from the `id` query parameter.
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
@@ -634,6 +700,7 @@ func parseSnapshot(dl *db.NotificationDelivery) (notify.Snapshot, error) {
 		// snapshot may have been written by an older version.
 		snap.Kind = dl.EventKind
 	}
+	snap.EventID = dl.EventID
 	return snap, nil
 }
 

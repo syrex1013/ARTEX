@@ -150,6 +150,21 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	return scanFindings(rows)
 }
 
+// ListDetachedTaskFindings returns saved findings without an exploration node.
+func (d *DB) ListDetachedTaskFindings(taskID int64, limit int) ([]*DBFinding, error) {
+	rows, err := d.Query(`
+		SELECT `+findingSelectCols+`
+		FROM findings f
+		JOIN tasks t ON f.task_id = t.id
+		WHERE t.id = $1 AND t.deleted_at IS NULL AND f.node_id IS NULL
+		ORDER BY f.created_at DESC, f.id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no
 // filter on that column". Sort is "severity" (severity desc, then newest) or
 // anything else (newest first).

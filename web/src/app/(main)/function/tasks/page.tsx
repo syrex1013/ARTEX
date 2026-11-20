@@ -46,6 +46,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { useEngagement } from "@/components/engagement-provider";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -306,6 +307,12 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 }
 
 export default function TasksPage() {
+  const { engagement, loading, selectedId } = useEngagement();
+  if ((loading || selectedId) && !engagement) return <p role="status">Loading engagement…</p>;
+  return <TasksConsole key={engagement?.id ?? 0} engagementId={engagement?.id} />;
+}
+
+function TasksConsole({ engagementId }: { engagementId?: number }) {
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
@@ -356,9 +363,14 @@ export default function TasksPage() {
     );
   }, [categoryFilter, filtersHydrated, statusFilter]);
 
+  const engagementTasks = React.useMemo(
+    () => tasks.filter((task) => engagementId == null || task.engagement_id === engagementId),
+    [tasks, engagementId],
+  );
+
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
-    return tasks.filter((t) => {
+    return engagementTasks.filter((t) => {
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
@@ -376,7 +388,7 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [engagementTasks, query, statusFilter, categoryFilter]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
   const ordered = React.useMemo(() => {
@@ -405,16 +417,20 @@ export default function TasksPage() {
   );
 
   // Multi-select delete: the selection survives paging/filter changes and only shrinks when a task truly disappears (deleted or no longer returned by the backend).
-  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [selection, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const selectedIds = React.useMemo(
+    () => new Set(engagementTasks.filter((task) => selection.has(task.id)).map((task) => task.id)),
+    [engagementTasks, selection],
+  );
 
   React.useEffect(() => {
     setSelectedIds((prev) => {
       if (prev.size === 0) return prev;
-      const live = new Set(tasks.map((t) => t.id));
+      const live = new Set(engagementTasks.map((t) => t.id));
       const next = new Set([...prev].filter((id) => live.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [tasks]);
+  }, [engagementTasks]);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {

@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname, useRouter } from "next/navigation";
 
+import { EngagementManagement } from "@/components/engagement-management";
 import { EngagementSelector } from "@/components/engagement-provider";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -82,6 +83,7 @@ export function MainContent({ children }: { children: ReactNode }) {
               className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
             />
             <EngagementSelector />
+            <EngagementManagement compact />
             {currentUser.role === "admin" && (
               <div className="hidden sm:block">
                 <SearchDialog />

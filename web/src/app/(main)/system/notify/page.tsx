@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -58,6 +59,7 @@ export default function NotifyPage() {
   const [form, setForm] = React.useState<ChannelForm>(emptyForm("dingtalk"));
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
+  const [preview, setPreview] = React.useState("");
 
   const [globalSaving, setGlobalSaving] = React.useState(false);
   const [baseURL, setBaseURL] = React.useState("");
@@ -125,6 +127,13 @@ export default function NotifyPage() {
       taskIDsText: (f.task_ids ?? []).join(","),
       assetIDsText: (f.asset_ids ?? []).join(","),
       onStatusChange: f.on_status_change ?? false,
+      eventsText: (f.events ?? []).join(","),
+      engagementIDsText: (f.engagement_ids ?? []).join(","),
+      threadIDsText: (f.thread_ids ?? []).join(","),
+      taskStatusesText: (f.task_statuses ?? []).join(","),
+      severitiesText: (f.severities ?? []).join(","),
+      chatContextsText: (f.chat_contexts ?? []).join(","),
+      textText: (f.text ?? []).join("\n"),
     });
     setOpen(true);
   }
@@ -175,13 +184,23 @@ export default function NotifyPage() {
   }
 
   function buildFilter(): NotificationFilter {
+    const events = parseKeywords(form.eventsText);
+    const finding = events.length === 0 || events.some((v) => v.startsWith("finding_"));
+    const task = finding || events.includes("task_status_changed") || events.includes("approval_requested");
     return {
-      min_severity: form.minSeverity || undefined,
-      vulnclass_include: parseKeywords(form.includeText),
-      vulnclass_exclude: parseKeywords(form.excludeText),
-      task_ids: parseIDs(form.taskIDsText),
-      asset_ids: parseIDs(form.assetIDsText),
-      on_status_change: form.onStatusChange,
+      min_severity: finding ? form.minSeverity || undefined : undefined,
+      vulnclass_include: finding ? parseKeywords(form.includeText) : [],
+      vulnclass_exclude: finding ? parseKeywords(form.excludeText) : [],
+      task_ids: task ? parseIDs(form.taskIDsText) : [],
+      asset_ids: finding ? parseIDs(form.assetIDsText) : [],
+      on_status_change: finding && form.onStatusChange,
+      events,
+      engagement_ids: parseIDs(form.engagementIDsText),
+      thread_ids: events.includes("chat_message") ? parseIDs(form.threadIDsText) : [],
+      task_statuses: events.includes("task_status_changed") ? parseKeywords(form.taskStatusesText) : [],
+      severities: finding ? parseKeywords(form.severitiesText) : [],
+      chat_contexts: events.includes("chat_message") ? parseKeywords(form.chatContextsText) : [],
+      text: events.includes("chat_message") ? parseKeywords(form.textText) : [],
     };
   }
 
@@ -229,6 +248,42 @@ export default function NotifyPage() {
       toast.error(`Test failed: ${(e as Error).message}`, { duration: 12000 });
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function previewTemplate() {
+    const template = String(form.config.message_template ?? "");
+    if (!template) return setPreview("");
+    try {
+      const response = await fetch("/api/notify/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          template,
+          snapshot: {
+            kind: parseKeywords(form.eventsText)[0] ?? "finding_created",
+            event_id: 1,
+            name: "Example finding",
+            summary: "Preview summary",
+            to_status: "open",
+            from_status: "",
+            actor: "preview-user",
+            context: "engagement",
+            engagement: "Example engagement",
+            engagement_id: 1,
+            task: "Example task",
+            task_id: 1,
+            thread: "",
+            thread_id: 0,
+            link: baseURL,
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const rendered = await response.json();
+      setPreview(String(rendered.text ?? rendered.html ?? ""));
+    } catch (e) {
+      toast.error(`Preview failed: ${(e as Error).message}`);
     }
   }
 
@@ -294,6 +349,10 @@ export default function NotifyPage() {
   }
 
   const fields = CHANNEL_FIELDS[form.kind] ?? [];
+  const selectedEvents = parseKeywords(form.eventsText);
+  const hasFindingEvents = selectedEvents.length === 0 || selectedEvents.some((v) => v.startsWith("finding_"));
+  const hasTaskEvents =
+    hasFindingEvents || selectedEvents.includes("task_status_changed") || selectedEvents.includes("approval_requested");
   const secretKeys = new Set(meta?.kinds.find((k) => k.kind === form.kind)?.secret_keys ?? []);
   const defaultRate = meta?.kinds.find((k) => k.kind === form.kind)?.default_rate_per_min ?? 0;
 
@@ -549,6 +608,20 @@ export default function NotifyPage() {
                   />
                 ))
               )}
+              {form.kind === "telegram" &&
+                typeof form.config.message_template === "string" &&
+                form.config.message_template && (
+                  <div className="grid gap-2">
+                    <Button type="button" variant="outline" onClick={previewTemplate}>
+                      Preview message
+                    </Button>
+                    {preview && (
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md border p-3 text-xs">
+                        {preview}
+                      </pre>
+                    )}
+                  </div>
+                )}
 
               <div className="grid gap-2">
                 <Label>Delivery timing</Label>
@@ -557,7 +630,7 @@ export default function NotifyPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="realtime">Realtime · one message per finding</SelectItem>
+                    <SelectItem value="realtime">Realtime · one message per event</SelectItem>
                     <SelectItem value="digest">Digest · merged into one message per interval</SelectItem>
                   </SelectContent>
                 </Select>
@@ -587,76 +660,174 @@ export default function NotifyPage() {
                 <p className="mb-3 font-medium text-sm">Filter rules (empty = no filtering)</p>
                 <div className="grid gap-4">
                   <div className="grid gap-2">
-                    <Label>Minimum severity</Label>
-                    <Select
-                      value={form.minSeverity || "all"}
-                      onValueChange={(v) => setF({ minSeverity: v === "all" ? "" : v })}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {SEVERITY_OPTIONS.map((o) => (
-                          <SelectItem key={o.value || "all"} value={o.value || "all"}>
-                            {o.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="grid gap-2">
-                    <Label htmlFor="n-inc">Only these vulnerability types</Label>
-                    <Textarea
-                      id="n-inc"
-                      placeholder={"SQL injection\ncommand execution"}
-                      value={form.includeText}
-                      onChange={(e) => setF({ includeText: e.target.value })}
-                    />
+                    <Label>Events</Label>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {[
+                        ["task_status_changed", "Task status changes"],
+                        ["finding_created", "Finding created"],
+                        ["finding_status_changed", "Finding status changes"],
+                        ["approval_requested", "Approval requests"],
+                        ["chat_message", "Shared chat messages"],
+                      ]
+                        .filter(([value]) => form.kind === "telegram" || value.startsWith("finding_"))
+                        .map(([value, label]) => {
+                          const selected = parseKeywords(form.eventsText).includes(value);
+                          return (
+                            <div key={value} className="flex items-center gap-2 text-sm">
+                              <Checkbox
+                                checked={selected}
+                                aria-label={label}
+                                onCheckedChange={(checked) => {
+                                  const values = new Set(parseKeywords(form.eventsText));
+                                  checked ? values.add(value) : values.delete(value);
+                                  setF({ eventsText: [...values].join(",") });
+                                }}
+                              />
+                              {label}
+                            </div>
+                          );
+                        })}
+                    </div>
                     <p className="text-muted-foreground text-xs">
-                      One keyword per line, matched case-insensitively as a substring. Leave empty for all types.
+                      Empty preserves legacy finding behavior. Values within each filter field use OR; fields combine
+                      with AND.
                     </p>
                   </div>
-                  <div className="grid gap-2">
-                    <Label htmlFor="n-exc">Exclude these vulnerability types</Label>
-                    <Textarea
-                      id="n-exc"
-                      placeholder={"Information disclosure"}
-                      value={form.excludeText}
-                      onChange={(e) => setF({ excludeText: e.target.value })}
-                    />
-                    <p className="text-muted-foreground text-xs">
-                      Exclusion beats inclusion: an item matching both is excluded.
-                    </p>
-                  </div>
-                  <div className="grid gap-2">
-                    <Label htmlFor="n-tasks">Restrict to task IDs</Label>
-                    <Input
-                      id="n-tasks"
-                      placeholder="1, 2, 3"
-                      value={form.taskIDsText}
-                      onChange={(e) => setF({ taskIDsText: e.target.value })}
-                    />
-                  </div>
-                  <div className="grid gap-2">
-                    <Label htmlFor="n-assets">Restrict to asset IDs</Label>
-                    <Input
-                      id="n-assets"
-                      placeholder="10, 11"
-                      value={form.assetIDsText}
-                      onChange={(e) => setF({ assetIDsText: e.target.value })}
-                    />
-                    <p className="text-muted-foreground text-xs">
-                      Empty task/asset = no restriction; when filled, the finding must intersect them.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <Switch
-                      checked={form.onStatusChange}
-                      onCheckedChange={(v) => setF({ onStatusChange: v })}
-                      aria-label="Include status changes"
-                    />
-                    Also push when a finding's status changes (realtime mode only)
-                  </div>
+                  {parseKeywords(form.eventsText).some((v) => v === "task_status_changed") && (
+                    <div className="grid gap-2">
+                      <Label htmlFor="n-task-status">Task statuses</Label>
+                      <Input
+                        id="n-task-status"
+                        value={form.taskStatusesText}
+                        onChange={(e) => setF({ taskStatusesText: e.target.value })}
+                        placeholder="running, done"
+                      />
+                    </div>
+                  )}
+                  {parseKeywords(form.eventsText).some((v) => v.startsWith("finding_")) && (
+                    <div className="grid gap-2">
+                      <Label htmlFor="n-severities">Finding severities</Label>
+                      <Input
+                        id="n-severities"
+                        value={form.severitiesText}
+                        onChange={(e) => setF({ severitiesText: e.target.value })}
+                        placeholder="high, critical"
+                      />
+                    </div>
+                  )}
+                  {parseKeywords(form.eventsText).includes("chat_message") && (
+                    <div className="grid gap-2">
+                      <Label htmlFor="n-chat-context">Chat contexts</Label>
+                      <Input
+                        id="n-chat-context"
+                        value={form.chatContextsText}
+                        onChange={(e) => setF({ chatContextsText: e.target.value })}
+                        placeholder="team, engagement"
+                      />
+                      <Label htmlFor="n-chat-text">Text matches</Label>
+                      <Textarea
+                        id="n-chat-text"
+                        value={form.textText}
+                        onChange={(e) => setF({ textText: e.target.value })}
+                        placeholder="incident\nurgent"
+                      />
+                    </div>
+                  )}
+                  {(hasFindingEvents || hasTaskEvents) && (
+                    <>
+                      <div className="grid gap-2">
+                        <Label htmlFor="n-engagements">Engagement IDs</Label>
+                        <Input
+                          id="n-engagements"
+                          value={form.engagementIDsText}
+                          onChange={(e) => setF({ engagementIDsText: e.target.value })}
+                          placeholder="1, 2"
+                        />
+                      </div>
+                      {parseKeywords(form.eventsText).includes("chat_message") && (
+                        <div className="grid gap-2">
+                          <Label htmlFor="n-threads">Thread IDs</Label>
+                          <Input
+                            id="n-threads"
+                            value={form.threadIDsText}
+                            onChange={(e) => setF({ threadIDsText: e.target.value })}
+                            placeholder="10, 11"
+                          />
+                        </div>
+                      )}
+                      <div className="grid gap-2">
+                        <Label>Minimum severity</Label>
+                        <Select
+                          value={form.minSeverity || "all"}
+                          onValueChange={(v) => setF({ minSeverity: v === "all" ? "" : v })}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {SEVERITY_OPTIONS.map((o) => (
+                              <SelectItem key={o.value || "all"} value={o.value || "all"}>
+                                {o.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="grid gap-2">
+                        <Label htmlFor="n-inc">Only these vulnerability types</Label>
+                        <Textarea
+                          id="n-inc"
+                          placeholder={"SQL injection\ncommand execution"}
+                          value={form.includeText}
+                          onChange={(e) => setF({ includeText: e.target.value })}
+                        />
+                        <p className="text-muted-foreground text-xs">
+                          One keyword per line, matched case-insensitively as a substring. Leave empty for all types.
+                        </p>
+                      </div>
+                      <div className="grid gap-2">
+                        <Label htmlFor="n-exc">Exclude these vulnerability types</Label>
+                        <Textarea
+                          id="n-exc"
+                          placeholder={"Information disclosure"}
+                          value={form.excludeText}
+                          onChange={(e) => setF({ excludeText: e.target.value })}
+                        />
+                        <p className="text-muted-foreground text-xs">
+                          Exclusion beats inclusion: an item matching both is excluded.
+                        </p>
+                      </div>
+                      <div className="grid gap-2">
+                        <Label htmlFor="n-tasks">Restrict to task IDs</Label>
+                        <Input
+                          id="n-tasks"
+                          placeholder="1, 2, 3"
+                          value={form.taskIDsText}
+                          onChange={(e) => setF({ taskIDsText: e.target.value })}
+                        />
+                      </div>
+                      <div className="grid gap-2">
+                        <Label htmlFor="n-assets">Restrict to asset IDs</Label>
+                        <Input
+                          id="n-assets"
+                          placeholder="10, 11"
+                          value={form.assetIDsText}
+                          onChange={(e) => setF({ assetIDsText: e.target.value })}
+                        />
+                        <p className="text-muted-foreground text-xs">
+                          Empty task/asset = no restriction; when filled, the finding must intersect them.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 text-sm">
+                        <Switch
+                          checked={form.onStatusChange}
+                          onCheckedChange={(v) => setF({ onStatusChange: v })}
+                          aria-label="Include status changes"
+                        />
+                        Also push when a finding's status changes (realtime mode only)
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 

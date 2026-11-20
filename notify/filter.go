@@ -12,6 +12,13 @@ import (
 // field means "no filtering" — which is exactly the fallback semantics for
 // malformed configuration; see ParseFilter.
 type Filter struct {
+	Events        []string `json:"events,omitempty"`
+	EngagementIDs []int64  `json:"engagement_ids,omitempty"`
+	TaskStatuses  []string `json:"task_statuses,omitempty"`
+	Severities    []string `json:"severities,omitempty"`
+	ChatContexts  []string `json:"chat_contexts,omitempty"`
+	ThreadIDs     []int64  `json:"thread_ids,omitempty"`
+	Text          []string `json:"text,omitempty"`
 	// MinSeverity is the minimum severity threshold (low/medium/high/critical);
 	// empty = no threshold.
 	MinSeverity string `json:"min_severity"`
@@ -76,6 +83,34 @@ func ValidMinSeverity(s string) bool {
 // follows ParseFilter's lenient semantics, so bad values already present in
 // historical data do not make the whole channel unreadable.
 func (f Filter) Validate() error {
+	for _, event := range f.Events {
+		if !slices.Contains([]string{EventFindingCreated, EventFindingStatusChanged, EventTaskStatusChanged, EventApprovalRequested, EventChatMessage}, event) {
+			return fmt.Errorf("invalid event %q", event)
+		}
+	}
+	for _, value := range f.TaskStatuses {
+		if !slices.Contains([]string{"created", "queued", "running", "paused", "done", "failed", "timeout"}, value) {
+			return fmt.Errorf("invalid task status %q", value)
+		}
+	}
+	for _, value := range f.ChatContexts {
+		if value != "team" && value != "engagement" {
+			return fmt.Errorf("invalid chat context %q", value)
+		}
+	}
+	for _, value := range f.Severities {
+		if value == "" || !ValidMinSeverity(value) {
+			return fmt.Errorf("invalid severity %q", value)
+		}
+	}
+	for _, ids := range [][]int64{f.TaskIDs, f.AssetIDs, f.EngagementIDs, f.ThreadIDs} {
+		for _, id := range ids {
+			if id <= 0 {
+				return fmt.Errorf("IDs must be positive")
+			}
+		}
+	}
+
 	if !ValidMinSeverity(f.MinSeverity) {
 		return fmt.Errorf("invalid min_severity %q; valid values: low / medium / high / critical, or empty for no threshold", f.MinSeverity)
 	}
@@ -86,32 +121,36 @@ func (f Filter) Validate() error {
 // filter.
 //
 // **It never returns an error**, for the same reason as ParseFilter: any internal
-// anomaly is treated as "match". Order of checks: event kind → severity
-// threshold → task/asset scope → vulnerability class keywords.
+// anomaly is treated as "match". Scope by event family before applying its filters.
 func Match(f Filter, s Snapshot) bool {
-	// Status-change events are only received by channels that explicitly opted
-	// in. Default is off, because the vast majority of users expect "push" to
-	// mean "a new vulnerability was found", not a running log of every status
-	// transition.
-	if s.Kind == EventFindingStatusChanged && !f.OnStatusChange {
+	if len(f.Events) > 0 {
+		// on_status_change still applies alongside an explicit events list
+		if !slices.Contains(f.Events, s.Kind) &&
+			!(s.Kind == EventFindingStatusChanged && f.OnStatusChange) {
+			return false
+		}
+	} else if s.Kind != EventFindingCreated && !(s.Kind == EventFindingStatusChanged && f.OnStatusChange) {
 		return false
 	}
-	if !AtLeast(s.Severity, f.MinSeverity) {
+	if len(f.EngagementIDs) > 0 && !slices.Contains(f.EngagementIDs, s.EngagementID) {
 		return false
 	}
-	if len(f.TaskIDs) > 0 && !slices.Contains(f.TaskIDs, s.TaskID) {
+	if s.Kind != EventChatMessage && len(f.TaskIDs) > 0 && !slices.Contains(f.TaskIDs, s.TaskID) {
 		return false
 	}
-	if len(f.AssetIDs) > 0 && !intersectsInt(f.AssetIDs, s.AssetIDs) {
-		return false
-	}
-	// Exclusion first: hitting any exclusion keyword knocks the event out, even
-	// if it also hits the include list.
-	if len(f.VulnClassExclude) > 0 && containsAnyFold(s.VulnClass, f.VulnClassExclude) {
-		return false
-	}
-	if len(f.VulnClassInclude) > 0 && !containsAnyFold(s.VulnClass, f.VulnClassInclude) {
-		return false
+	switch s.Kind {
+	case EventTaskStatusChanged:
+		return len(f.TaskStatuses) == 0 || slices.Contains(f.TaskStatuses, s.ToStatus)
+	case EventChatMessage:
+		return (len(f.ChatContexts) == 0 || slices.Contains(f.ChatContexts, s.Context)) &&
+			(len(f.ThreadIDs) == 0 || slices.Contains(f.ThreadIDs, s.ThreadID)) &&
+			(len(f.Text) == 0 || containsAnyFold(s.Name+"\n"+s.Summary, f.Text))
+	case EventFindingCreated, EventFindingStatusChanged:
+		return (len(f.Severities) == 0 || slices.Contains(f.Severities, s.Severity)) &&
+			AtLeast(s.Severity, f.MinSeverity) &&
+			(len(f.AssetIDs) == 0 || intersectsInt(f.AssetIDs, s.AssetIDs)) &&
+			!containsAnyFold(s.VulnClass, f.VulnClassExclude) &&
+			(len(f.VulnClassInclude) == 0 || containsAnyFold(s.VulnClass, f.VulnClassInclude))
 	}
 	return true
 }
@@ -138,4 +177,19 @@ func containsAnyFold(s string, keywords []string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateForKind keeps non-finding events on adapters that can render them.
+func (f Filter) ValidateForKind(kind string) error {
+	if err := f.Validate(); err != nil {
+		return err
+	}
+	if kind != KindTelegram {
+		for _, event := range f.Events {
+			if event != EventFindingCreated && event != EventFindingStatusChanged {
+				return fmt.Errorf("event %q requires Telegram", event)
+			}
+		}
+	}
+	return nil
 }

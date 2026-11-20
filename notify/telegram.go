@@ -50,7 +50,7 @@ func (telegramChannel) Validate(cfg map[string]any) error {
 			return fmt.Errorf("invalid API URL: %w", err)
 		}
 	}
-	return nil
+	return ValidateTelegramTemplate(cfgString(cfg, "message_template"))
 }
 
 func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message) (int, error) {
@@ -61,7 +61,10 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	if err != nil {
 		return 0, Permanent(err)
 	}
-	text, kept := telegramHTML(m)
+	text, kept, err := RenderTelegram(cfgString(cfg, "message_template"), m)
+	if err != nil {
+		return 0, Permanent(err)
+	}
 	payload := map[string]any{
 		"chat_id":                  cfgString(cfg, "chat_id"),
 		"text":                     text,

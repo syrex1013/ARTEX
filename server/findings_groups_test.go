@@ -15,6 +15,44 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
+func TestTaskFindingsIncludesSavedFindingsWithoutNodes(t *testing.T) {
+	s, _ := collaborationFixture(t)
+	_, token := collaborationUser(t, s, "findings-admin", true)
+	task, err := s.m.CreateTask("Historical task", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.m.CreateTask("Other task", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid := mustTaskID(t, task.ID)
+	add := func(taskID, nodeID int64) string {
+		t.Helper()
+		id, err := s.m.pg.AddFinding(taskID, nodeID, "fixture", "Saved finding", db.SeverityLow, "", "", "test", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i64s(id)
+	}
+	detached := add(tid, 0)
+	add(mustTaskID(t, other.ID), 0)
+	node, err := task.Store.AddNode(db.KindFinding, map[string]any{"name": "Graph finding"}, 0, "confirmed", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked := add(tid, node)
+	res := collaborationRequest(s, token, http.MethodGet, "/api/exploration/findings?task="+task.ID, "")
+	var findings []FindingDTO
+	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &findings) != nil || len(findings) != 2 {
+		t.Fatalf("expected two findings, got HTTP %d: %s", res.Code, res.Body.String())
+	}
+	if findings[0].ID != i64s(node) || findings[0].FindingID != linked ||
+		findings[1].ID != "finding:"+detached || findings[1].FindingID != detached || findings[1].TaskID != task.ID {
+		t.Fatalf("unexpected task findings: %+v", findings)
+	}
+}
+
 func TestFindingPaginationParam(t *testing.T) {
 	for _, test := range []struct {
 		raw, name             string

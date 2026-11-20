@@ -1,4 +1,4 @@
-import { EngagementWorkspace } from "@/components/engagement-workspace";
+import { EngagementDiscussion } from "@/components/engagement-discussion";
 export default function Page() {
-  return <EngagementWorkspace view="discussion" />;
+  return <EngagementDiscussion team />;
 }

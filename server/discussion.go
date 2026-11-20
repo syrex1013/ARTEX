@@ -20,6 +20,14 @@ import (
 )
 
 func (s *Server) registerDiscussionRoutes(m *http.ServeMux) {
+	m.HandleFunc("GET /api/collab/team/threads", s.listDiscussionThreads)
+	m.HandleFunc("POST /api/collab/team/threads", s.createDiscussionThread)
+	m.HandleFunc("GET /api/collab/team/threads/{tid}/messages", s.listDiscussionMessages)
+	m.HandleFunc("POST /api/collab/team/threads/{tid}/messages", s.sendDiscussionMessage)
+	m.HandleFunc("GET /api/collab/team/threads/{tid}/events", s.streamDiscussionEvents)
+	m.HandleFunc("GET /api/collab/team/threads/{tid}/attachments", s.listDiscussionAttachments)
+	m.HandleFunc("POST /api/collab/team/threads/{tid}/attachments", s.uploadDiscussionAttachment)
+	m.HandleFunc("GET /api/collab/team/threads/{tid}/attachments/{aid}", s.downloadDiscussionAttachment)
 	m.HandleFunc("GET /api/collab/engagements/{eid}/threads", s.listDiscussionThreads)
 	m.HandleFunc("POST /api/collab/engagements/{eid}/threads", s.createDiscussionThread)
 	m.HandleFunc("GET /api/collab/engagements/{eid}/threads/{tid}/messages", s.listDiscussionMessages)
@@ -47,11 +55,11 @@ func (s *Server) discussionThread(r *http.Request, eid int64) (discussionThread,
 		return t, sql.ErrNoRows
 	}
 	u := requestUser(r)
-	err = s.m.pg.QueryRowContext(r.Context(), `SELECT id,engagement_id,owner_id,title,kind FROM discussion_threads WHERE id=$1 AND engagement_id=$2 AND (kind<>'private_ai' OR owner_id=$3 OR $4)`, id, eid, u.ID, u.Admin).Scan(&t.ID, &t.EngagementID, &t.OwnerID, &t.Title, &t.Kind)
+	err = s.m.pg.QueryRowContext(r.Context(), `SELECT id,COALESCE(engagement_id,0),owner_id,title,kind FROM discussion_threads WHERE id=$1 AND engagement_id IS NOT DISTINCT FROM NULLIF($2::bigint,0) AND (kind<>'private_ai' OR owner_id=$3 OR $4)`, id, eid, u.ID, u.Admin).Scan(&t.ID, &t.EngagementID, &t.OwnerID, &t.Title, &t.Kind)
 	return t, err
 }
 func (s *Server) threadAccess(w http.ResponseWriter, r *http.Request) (discussionThread, bool) {
-	eid, ok := s.engagement(w, r, 1)
+	eid, ok := s.discussionContext(w, r)
 	if !ok {
 		return discussionThread{}, false
 	}
@@ -67,25 +75,69 @@ func (s *Server) threadAccess(w http.ResponseWriter, r *http.Request) (discussio
 	return t, true
 }
 func (s *Server) listDiscussionThreads(w http.ResponseWriter, r *http.Request) {
-	eid, ok := s.engagement(w, r, 1)
+	eid, ok := s.discussionContext(w, r)
 	if !ok {
 		return
 	}
 	u := requestUser(r)
 	limit, offset := collabPage(r)
-	s.collabJSON(w, r, `SELECT COALESCE(jsonb_agg(x),'[]') FROM (SELECT t.id,t.title,t.kind,t.owner_id,t.created_at,u.display_name AS owner FROM discussion_threads t JOIN local_users u ON u.id=t.owner_id WHERE engagement_id=$1 AND (kind<>'private_ai' OR owner_id=$2 OR $3) ORDER BY id DESC LIMIT $4 OFFSET $5) x`, eid, u.ID, u.Admin, limit, offset)
+	s.collabJSON(w, r, `SELECT COALESCE(jsonb_agg(x),'[]') FROM (SELECT t.id,t.title,t.kind,t.owner_id,t.created_at,u.display_name AS owner FROM discussion_threads t JOIN local_users u ON u.id=t.owner_id WHERE engagement_id IS NOT DISTINCT FROM NULLIF($1::bigint,0) AND (kind<>'private_ai' OR owner_id=$2 OR $3) ORDER BY id DESC LIMIT $4 OFFSET $5) x`, eid, u.ID, u.Admin, limit, offset)
 }
 func (s *Server) createDiscussionThread(w http.ResponseWriter, r *http.Request) {
-	eid, ok := s.engagement(w, r, 1)
+	eid, ok := s.discussionContext(w, r)
 	if !ok {
 		return
 	}
 	var q struct{ Title, Kind string }
-	if decode(r, &q) != nil || strings.TrimSpace(q.Title) == "" || len(q.Title) > 200 || q.Kind != "discussion" && q.Kind != "shared_ai" && q.Kind != "private_ai" {
+	if decode(r, &q) != nil {
+		writeErr(w, 400, "Invalid thread")
+		return
+	}
+	if eid == 0 && q.Kind == "" {
+		q.Kind = "discussion"
+	}
+	if strings.TrimSpace(q.Title) == "" || len(q.Title) > 200 || (q.Kind != "discussion" && q.Kind != "shared_ai" && q.Kind != "private_ai") || (eid == 0 && q.Kind != "discussion") {
 		writeErr(w, 400, "Title and valid thread kind required")
 		return
 	}
-	s.collabMutation(w, r, eid, "thread.create", q.Title, `INSERT INTO discussion_threads(engagement_id,owner_id,title,kind) VALUES($1,$2,$3,$4)`, eid, requestUser(r).ID, q.Title, q.Kind)
+	tx, err := s.m.pg.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	defer tx.Rollback()
+	if eid > 0 {
+		if err = s.lockEngagement(r, tx, eid); err != nil {
+			writeErr(w, 404, "Not found")
+			return
+		}
+	}
+	var id int64
+	err = tx.QueryRowContext(r.Context(), `INSERT INTO discussion_threads(engagement_id,owner_id,title,kind) VALUES(NULLIF($1::bigint,0),$2,$3,$4) RETURNING id`, eid, requestUser(r).ID, q.Title, q.Kind).Scan(&id)
+	if err == nil {
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO collaboration_audit(actor_id,engagement_id,action,subject) VALUES($1,NULLIF($2::bigint,0),'thread.create',$3)`, requestUser(r).ID, eid, q.Title)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		writeErr(w, 409, "Change rejected: invalid reference or conflicting state")
+		return
+	}
+	writeJSON(w, 201, map[string]any{"id": id})
+}
+
+// Team routes authorize the session; engagement routes additionally require membership.
+func (s *Server) discussionContext(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	if r.PathValue("eid") != "" {
+		return s.engagement(w, r, 1)
+	}
+	// requireAuth already authenticated this request and stored the user in context.
+	if requestUser(r) == nil {
+		writeErr(w, 401, "Authentication required")
+		return 0, false
+	}
+	return 0, true
 }
 
 const discussionMessageProjection = `jsonb_build_object('id',m.id,'author_id',m.author_id,'author',u.display_name,'client_id',m.client_id,'kind',m.kind,'body',m.body,'state',m.state,'error',m.error,'created_at',m.created_at,'attachment_id',m.attachment_id,'model',m.model,'usage',m.usage)`
@@ -128,9 +180,11 @@ func (s *Server) sendDiscussionMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if err = s.lockEngagement(r, tx, t.EngagementID); err != nil {
-		writeErr(w, 404, "Not found")
-		return
+	if t.EngagementID > 0 {
+		if err = s.lockEngagement(r, tx, t.EngagementID); err != nil {
+			writeErr(w, 404, "Not found")
+			return
+		}
 	}
 	var id int64
 	err = tx.QueryRow(`INSERT INTO discussion_messages(thread_id,author_id,client_id,kind,body,attachment_id) SELECT $1,$2,$3,'human',$4,$5::uuid WHERE $5::uuid IS NULL OR EXISTS(SELECT 1 FROM discussion_attachments WHERE id=$5::uuid AND thread_id=$1) ON CONFLICT(thread_id,client_id) DO UPDATE SET client_id=EXCLUDED.client_id WHERE discussion_messages.author_id=EXCLUDED.author_id AND discussion_messages.body=EXCLUDED.body AND discussion_messages.kind='human' AND discussion_messages.attachment_id IS NOT DISTINCT FROM EXCLUDED.attachment_id RETURNING id`, t.ID, requestUser(r).ID, q.ClientID, q.Body, q.AttachmentID).Scan(&id)
@@ -365,7 +419,7 @@ func (s *Server) streamDiscussionEvents(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var allowed bool
-		if err = s.m.pg.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM discussion_threads t WHERE t.id=$1 AND t.engagement_id=$2 AND (t.kind<>'private_ai' OR t.owner_id=$3 OR $4) AND ($4 OR EXISTS(SELECT 1 FROM engagement_members WHERE engagement_id=$2 AND user_id=$3)))`, t.ID, t.EngagementID, u.ID, u.Admin).Scan(&allowed); err != nil || !allowed {
+		if err = s.m.pg.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM discussion_threads t WHERE t.id=$1 AND t.engagement_id IS NOT DISTINCT FROM NULLIF($2::bigint,0) AND (t.kind<>'private_ai' OR t.owner_id=$3 OR $4) AND ($2::bigint=0 OR $4 OR EXISTS(SELECT 1 FROM engagement_members WHERE engagement_id=$2 AND user_id=$3)))`, t.ID, t.EngagementID, u.ID, u.Admin).Scan(&allowed); err != nil || !allowed {
 			return
 		}
 		rows, err := s.m.pg.QueryContext(r.Context(), `SELECT e.id,`+discussionMessageProjection+` FROM discussion_events e JOIN discussion_messages m ON m.id=e.message_id JOIN local_users u ON u.id=m.author_id WHERE e.thread_id=$1 AND e.id>$2 ORDER BY e.id LIMIT 100`, t.ID, cursor)

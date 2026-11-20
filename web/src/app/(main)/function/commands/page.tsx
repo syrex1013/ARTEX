@@ -2,8 +2,18 @@
 
 import * as React from "react";
 
-import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  BarChart3Icon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  Loader2Icon,
+  RefreshCwIcon,
+  SearchIcon,
+  TerminalIcon,
+} from "lucide-react";
 
+import { CopyButton } from "@/components/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -17,6 +27,8 @@ import { api } from "@/lib/api";
 import type { CommandRecord, ToolStat } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { toolInput, toolOutput, toolPreview } from "./preview";
+
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
     month: "2-digit",
@@ -25,19 +37,6 @@ function fmtTime(ts: string) {
     minute: "2-digit",
     second: "2-digit",
   });
-}
-
-// toolInput renders a tool's raw input for display. Bash's {"command":"..."} is
-// unwrapped to the bare command; other tools show their pretty-printed JSON args.
-function toolInput(raw: string): string {
-  try {
-    const obj = JSON.parse(raw);
-    if (obj && typeof obj.command === "string") return obj.command;
-    return JSON.stringify(obj, null, 2);
-  } catch {
-    /* not JSON */
-  }
-  return raw;
 }
 
 // truncate clips a string to maxLen characters.
@@ -60,6 +59,8 @@ export default function CommandsPage() {
   const [commands, setCommands] = React.useState<CommandRecord[]>([]);
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
+  const [loadError, setLoadError] = React.useState(false);
+  const [reload, setReload] = React.useState(0);
 
   // Per-tool call counts. Fetched only when the dialog opens (one extra aggregate query, no need to pay for it on every page turn).
   const [statsOpen, setStatsOpen] = React.useState(false);
@@ -82,9 +83,11 @@ export default function CommandsPage() {
   }, [queryQ, taskFilter, size]);
 
   // Load data.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload intentionally retries the same request.
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
+    setLoadError(false);
     api
       .commands({ task: taskFilter || undefined, q: queryQ || undefined, page, size })
       .then((r) => {
@@ -96,12 +99,13 @@ export default function CommandsPage() {
         if (!alive) return;
         setCommands([]);
         setTotal(0);
+        setLoadError(true);
       })
       .finally(() => alive && setLoading(false));
     return () => {
       alive = false;
     };
-  }, [page, size, queryQ, taskFilter]);
+  }, [page, size, queryQ, taskFilter, reload]);
 
   // Stats follow the filters and describe the same set of records as the table (without pagination).
   React.useEffect(() => {
@@ -203,7 +207,7 @@ export default function CommandsPage() {
       <div className="flex h-[calc(100vh-13rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
           <div className="min-h-0 flex-1 overflow-auto">
-            <Table>
+            <Table className="min-w-[760px]">
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-[130px]">Time</TableHead>
@@ -215,7 +219,17 @@ export default function CommandsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && commands.length === 0 ? (
+                {loadError ? (
+                  <TableRow>
+                    <TableCell colSpan={6} className="py-12 text-center">
+                      <AlertCircleIcon className="mx-auto mb-2 h-5 w-5 text-destructive" />
+                      <div className="mb-3 text-muted-foreground text-sm">Could not load execution history</div>
+                      <Button variant="outline" size="sm" onClick={() => setReload((n) => n + 1)}>
+                        <RefreshCwIcon /> Retry
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ) : loading && commands.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-12 text-center">
                       <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
@@ -238,8 +252,17 @@ export default function CommandsPage() {
                   commands.map((cmd) => (
                     <TableRow
                       key={cmd.id}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Open ${cmd.tool || "tool"} execution ${cmd.id}`}
                       className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
                       onClick={() => setSelected(cmd)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setSelected(cmd);
+                        }
+                      }}
                     >
                       <TableCell className="text-muted-foreground text-xs tabular-nums">
                         {fmtTime(cmd.created_at)}
@@ -257,7 +280,7 @@ export default function CommandsPage() {
                       </TableCell>
                       <TableCell className="max-w-0">
                         <code className="block truncate font-mono text-xs">
-                          {truncate(toolInput(cmd.command), CMD_MAX_LEN)}
+                          {truncate(toolPreview(cmd.command), CMD_MAX_LEN)}
                         </code>
                       </TableCell>
                       <TableCell>
@@ -372,7 +395,10 @@ export default function CommandsPage() {
               </SheetHeader>
               <div className="grid min-h-0 flex-1 grid-rows-2 divide-y">
                 <div className="flex min-h-0 min-w-0 flex-col">
-                  <div className="border-b px-5 py-2 font-medium text-muted-foreground text-xs">Input</div>
+                  <div className="flex items-center justify-between border-b px-5 py-2 font-medium text-muted-foreground text-xs">
+                    <span>Input</span>
+                    <CopyButton text={toolInput(selected.command)} label="Copy" />
+                  </div>
                   <div className="min-h-0 flex-1 overflow-auto">
                     <pre className="whitespace-pre-wrap break-all p-5 font-mono text-xs">
                       {toolInput(selected.command)}
@@ -380,7 +406,10 @@ export default function CommandsPage() {
                   </div>
                 </div>
                 <div className="flex min-h-0 min-w-0 flex-col">
-                  <div className="border-b px-5 py-2 font-medium text-muted-foreground text-xs">Output</div>
+                  <div className="flex items-center justify-between border-b px-5 py-2 font-medium text-muted-foreground text-xs">
+                    <span>Output</span>
+                    <CopyButton text={selected.output} label="Copy" />
+                  </div>
                   <div className="min-h-0 flex-1 overflow-auto">
                     <pre
                       className={cn(
@@ -388,7 +417,7 @@ export default function CommandsPage() {
                         selected.is_error && "text-red-600 dark:text-red-400",
                       )}
                     >
-                      {selected.output || "(empty)"}
+                      {toolOutput(selected.output) || "(empty)"}
                     </pre>
                   </div>
                 </div>

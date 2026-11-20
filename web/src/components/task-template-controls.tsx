@@ -373,6 +373,7 @@ export function TaskTemplateControls({
 }: TaskTemplateControlsProps) {
   const [templates, setTemplates] = React.useState<TaskTemplate[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState("");
   const [templateInputValue, setTemplateInputValue] = React.useState("");
   const [pendingTemplate, setPendingTemplate] = React.useState<TaskTemplate | null>(null);
   const [managerOpen, setManagerOpen] = React.useState(false);
@@ -380,10 +381,12 @@ export function TaskTemplateControls({
 
   const loadTemplates = React.useCallback(async () => {
     setLoading(true);
+    setLoadError("");
     try {
       setTemplates(await api.taskTemplates());
     } catch (error) {
       setTemplates([]);
+      setLoadError((error as Error).message);
       toast.error(`Failed to load templates: ${(error as Error).message}`);
     } finally {
       setLoading(false);
@@ -416,8 +419,13 @@ export function TaskTemplateControls({
       return;
     }
     setTemplateInputValue(template.name);
-    const hasContent = description.trim() !== "" || goal.trim() !== "";
-    const changesContent = description !== template.description || goal !== template.goal;
+    const hasContent =
+      description.trim() !== "" || goal.trim() !== "" || categoryID != null || (interceptRules?.length ?? 0) > 0;
+    const changesContent =
+      description !== template.description ||
+      goal !== template.goal ||
+      (categoryID ?? null) !== template.category_id ||
+      JSON.stringify(interceptRules ?? []) !== JSON.stringify(template.intercept_rules ?? []);
     if (hasContent && changesContent) {
       setPendingTemplate(template);
       return;
@@ -439,7 +447,9 @@ export function TaskTemplateControls({
     if (selectedTemplateID === id) onSelectedTemplateIDChange(null);
   };
 
-  let pickerPlaceholder = loading ? "Loading templates" : "No task templates yet";
+  let pickerPlaceholder = "No task templates yet";
+  if (loadError) pickerPlaceholder = "Templates unavailable";
+  if (loading) pickerPlaceholder = "Loading templates";
   if (!loading && templates.length > 0) pickerPlaceholder = "Search and select a task template";
 
   return (
@@ -471,6 +481,14 @@ export function TaskTemplateControls({
             </Button>
           </div>
         </div>
+        {loadError && (
+          <FieldDescription className="text-destructive">
+            Could not load templates.{" "}
+            <button type="button" className="underline" onClick={() => void loadTemplates()}>
+              Retry
+            </button>
+          </FieldDescription>
+        )}
         <Combobox
           items={templates}
           itemToStringLabel={(template) => template.name}

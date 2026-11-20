@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net/http"
 	"net/url"
@@ -52,6 +53,11 @@ type Config struct {
 	//   "disabled" = explicitly off; "enabled" = on. Fully decoupled from
 	//   ReasoningEffort — some endpoints have no thinking field and activate thinking
 	//   via the effort parameter alone, so the two can be set independently.
+	//   "fixed-thinking" = a model that always thinks and rejects thinking.type
+	//   ("cannot be disabled", e.g. z.ai glm-5.3-flash with error 1210): the field
+	//   is never sent, and per-request Thinking:"disabled" overrides (compactor,
+	//   intercept, sidequestion) are stripped so such a model cannot 400 the
+	//   request and burn the whole failover chain.
 	ThinkingType string
 	// ReasoningEffort independently controls the thinking "effort" field:
 	//   "" = don't send (default); "low"/"medium"/"high"/"xhigh"/"max" = the effort level.
@@ -375,8 +381,14 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	}
 	// The thinking on/off and effort fields are each passed through as-is (empty =
 	// the field is not sent). The two are decoupled: send only thinking.type, only
-	// effort, both, or neither.
-	lc.ThinkingType = c.ThinkingType
+	// effort, both, or neither. "fixed-thinking" never sends the field and strips
+	// per-request disable overrides (see Config.ThinkingType).
+	fixedThinking := strings.TrimSpace(c.ThinkingType) == "fixed-thinking"
+	if fixedThinking {
+		lc.ThinkingType = ""
+	} else {
+		lc.ThinkingType = c.ThinkingType
+	}
 	lc.ReasoningEffort = c.ReasoningEffort
 	// Field-name selection for the output cap (empty = use max_tokens). The cap's
 	// VALUE is not here: it travels per round with agentcore.Options.MaxTokens; the
@@ -391,7 +403,48 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	if fixedThinking {
+		prov = fixedThinkingProvider{inner: prov}
+	}
+	return prov, nil
+}
+
+// fixedThinkingProvider serves Config.ThinkingType == "fixed-thinking": the model
+// always thinks and rejects thinking.type with "cannot be disabled" (z.ai error
+// 1210 on glm-5.3-flash). The thinking field is already dropped from the config
+// above; this wrapper also neutralizes per-request Thinking:"disabled" overrides
+// (compactor, intercept, sidequestion summarize with thinking off) so the request
+// stays valid for models that cannot turn thinking off.
+type fixedThinkingProvider struct{ inner llm.Provider }
+
+// fixedThinkingAllowance is the extra output budget granted when a thinking-off
+// request is sent to an always-thinking model: its mandatory reasoning tokens
+// count against max_tokens, and the caps of the utility callers (1024-2048) were
+// sized for replies without reasoning.
+const fixedThinkingAllowance = 4096
+
+func withThinkingAllowance(req llm.CompletionRequest) llm.CompletionRequest {
+	if req.Thinking == "disabled" {
+		req.Thinking = ""
+		if req.MaxTokens > 0 {
+			req.MaxTokens += fixedThinkingAllowance
+		}
+	}
+	return req
+}
+
+func (f fixedThinkingProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	req = withThinkingAllowance(req)
+	return f.inner.Stream(ctx, req)
+}
+
+func (f fixedThinkingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	req = withThinkingAllowance(req)
+	return f.inner.Complete(ctx, req)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,

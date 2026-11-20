@@ -215,6 +215,9 @@ func extractToken(r *http.Request) string {
 	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
 		return c.Value
 	}
+	if strings.HasPrefix(r.URL.Path, "/api/collab/engagements/") && strings.HasSuffix(r.URL.Path, "/loot/download") {
+		return ""
+	}
 	return r.URL.Query().Get("token")
 }
 

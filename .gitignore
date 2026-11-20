@@ -68,3 +68,9 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# Local migration artifacts
+/handoff.md
+/tmp/
+/apply_result.txt
+/migrate_result.txt

@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS discussion_threads (
  kind TEXT NOT NULL CHECK(kind IN ('discussion','shared_ai','private_ai')),
  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE discussion_threads ALTER COLUMN engagement_id DROP NOT NULL;
+ALTER TABLE discussion_threads DROP CONSTRAINT IF EXISTS discussion_threads_global_kind;
+ALTER TABLE discussion_threads ADD CONSTRAINT discussion_threads_global_kind CHECK (engagement_id IS NOT NULL OR kind='discussion');
 CREATE INDEX IF NOT EXISTS idx_threads_engagement ON discussion_threads(engagement_id,id DESC);
 CREATE TABLE IF NOT EXISTS discussion_messages (
  id BIGSERIAL PRIMARY KEY, thread_id BIGINT NOT NULL REFERENCES discussion_threads(id),

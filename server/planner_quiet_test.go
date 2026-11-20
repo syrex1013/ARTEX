@@ -3,6 +3,7 @@ package server
 import (
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -122,5 +123,58 @@ func TestPlannerQuietModeToggleMidRun(t *testing.T) {
 	live, _ = m.Task(created.ID)
 	if !live.PlanQuietMode {
 		t.Fatal("toggle back on failed")
+	}
+}
+
+// A resume must always plan, even with quiet mode on: the resume wake-up is an
+// edge round, and the fingerprint recorded before the pause is stale input (the
+// pause interrupted a round mid-plan). Without clearing it, a resumed task with
+// in-flight work idles until the next heartbeat.
+func TestResumeClearsQuietFingerprint(t *testing.T) {
+	skipWithoutDSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		t.Skip("no postgres for this run")
+	}
+	created, err := m.CreateTaskWithOptions("resume-quiet probe", "goal", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt, ok := m.Task(created.ID)
+	if !ok {
+		t.Fatal("task not found")
+	}
+	if _, err := tt.Store.AddGoal(map[string]any{"summary": "g1"}, "seed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.Store.AddIntent(map[string]any{"summary": "i1"}, 0, nil, "seed"); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := tt.Store.OpenGoalFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(m)
+	e.goalFP.Store(tt.ID, fp)
+	e.Pause(tt.ID, agent.AbortPausedByUser)
+	if !e.quietSkipEdge(tt) {
+		t.Fatal("precondition: unchanged goals + in-flight intent must skip an edge round")
+	}
+
+	e.Resume(tt)
+	if _, ok := e.goalFP.Load(tt.ID); ok {
+		t.Fatal("resume must clear the stale fingerprint")
+	}
+	if e.quietSkipEdge(tt) {
+		t.Fatal("resume round must not be skipped by quiet mode")
+	}
+	select {
+	case <-tt.notify:
+	default:
+		t.Fatal("resume must wake the planner")
 	}
 }

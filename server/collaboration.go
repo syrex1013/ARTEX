@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Autumn-27/artex/db"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type engagementAccess struct {
@@ -151,6 +154,8 @@ func collabPage(r *http.Request) (int, int) {
 func (s *Server) registerCollaborationRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/collab/engagements", s.listEngagements)
 	m.HandleFunc("POST /api/collab/engagements", s.createEngagement)
+	m.HandleFunc("DELETE /api/collab/engagements/empty", s.deleteEmptyEngagements)
+	m.HandleFunc("DELETE /api/collab/engagements/{eid}", s.deleteEmptyEngagements)
 	m.HandleFunc("GET /api/collab/engagements/{eid}", s.getEngagement)
 	m.HandleFunc("PATCH /api/collab/engagements/{eid}", s.updateEngagement)
 	m.HandleFunc("GET /api/collab/engagements/{eid}/members", s.listMembers)
@@ -165,13 +170,15 @@ func (s *Server) registerCollaborationRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/collab/engagements/{eid}/assets", s.engagementAssets)
 	m.HandleFunc("GET /api/collab/engagements/{eid}/snapshot", s.getEngagementSnapshot)
 	m.HandleFunc("GET /api/collab/engagements/{eid}/summary", s.engagementSummary)
+	s.registerLootRoutes(m)
 	s.registerReportRoutes(m)
 	s.registerDiscussionRoutes(m)
 }
 func (s *Server) listEngagements(w http.ResponseWriter, r *http.Request) {
 	u := requestUser(r)
 	limit, offset := collabPage(r)
-	s.collabJSON(w, r, `SELECT COALESCE(jsonb_agg(x),'[]') FROM (SELECT e.*,CASE WHEN $2 THEN 'manager' ELSE m.role END AS role FROM engagements e LEFT JOIN engagement_members m ON m.engagement_id=e.id AND m.user_id=$1 WHERE $2 OR m.user_id IS NOT NULL ORDER BY e.id DESC LIMIT $3 OFFSET $4) x`, u.ID, u.Admin, limit, offset)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	s.collabJSON(w, r, `SELECT COALESCE(jsonb_agg(x),'[]') FROM (SELECT e.*,CASE WHEN $2 THEN 'manager' ELSE m.role END AS role FROM engagements e LEFT JOIN engagement_members m ON m.engagement_id=e.id AND m.user_id=$1 WHERE ($2 OR m.user_id IS NOT NULL) AND ($6='' OR e.name ILIKE $5 OR e.description ILIKE $5 OR e.status ILIKE $5 OR (CASE WHEN $2 THEN 'manager' ELSE m.role END) ILIKE $5) ORDER BY e.id DESC LIMIT $3 OFFSET $4) x`, u.ID, u.Admin, limit, offset, "%"+q+"%", q)
 }
 func (s *Server) createEngagement(w http.ResponseWriter, r *http.Request) {
 	u := requestUser(r)
@@ -207,6 +214,107 @@ func (s *Server) createEngagement(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 201, map[string]any{"id": id})
 }
+
+// Delete only empty engagements. Lock candidate rows before rechecking
+// references so concurrent task creation and collaboration writes cannot race cleanup.
+func (s *Server) deleteEmptyEngagements(w http.ResponseWriter, r *http.Request) {
+	u := requestUser(r)
+	if !u.Admin {
+		writeErr(w, 403, "Administrator required")
+		return
+	}
+	var target int64
+	if value := r.PathValue("eid"); value != "" {
+		id, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || id <= 0 {
+			writeErr(w, 404, "Not found")
+			return
+		}
+		target = id
+	}
+
+	const empty = `NOT e.legacy
+		AND NOT EXISTS (SELECT 1 FROM tasks WHERE engagement_id=e.id)
+		AND NOT EXISTS (SELECT 1 FROM conversations WHERE engagement_id=e.id)
+		AND NOT EXISTS (SELECT 1 FROM saved_reports WHERE engagement_id=e.id)
+		AND NOT EXISTS (SELECT 1 FROM discussion_threads WHERE engagement_id=e.id)
+		AND NOT EXISTS (SELECT 1 FROM collaboration_audit WHERE engagement_id=e.id AND action='loot.dump')`
+	ctx := r.Context()
+	fail := func() { writeErr(w, 503, errDataSourceUnavailable) }
+	tx, err := s.m.pg.BeginTx(ctx, nil)
+	if err != nil {
+		fail()
+		return
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT e.id FROM engagements e WHERE ($1=0 OR e.id=$1) AND `+empty+` ORDER BY e.id FOR UPDATE`, target)
+	if err != nil {
+		fail()
+		return
+	}
+	var candidates []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			fail()
+			return
+		}
+		candidates = append(candidates, id)
+	}
+	if err := rows.Close(); err != nil || rows.Err() != nil {
+		fail()
+		return
+	}
+
+	removed := make([]int64, 0, len(candidates))
+	for _, id := range candidates {
+		var stillEmpty bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+empty+` FROM engagements e WHERE e.id=$1`, id).Scan(&stillEmpty); err != nil {
+			fail()
+			return
+		}
+		if !stillEmpty {
+			continue
+		}
+		// Imported or manually copied archives may lack a Loot audit entry.
+		dumpDir := filepath.Join(s.m.dir, "loot-dumps", strconv.FormatInt(id, 10))
+		if _, err := os.Lstat(dumpDir); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fail()
+			return
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM engagement_members WHERE engagement_id=$1`, id); err != nil {
+			fail()
+			return
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE collaboration_audit SET engagement_id=NULL, subject=concat('[engagement #',engagement_id,'] ',subject) WHERE engagement_id=$1`, id); err != nil {
+			fail()
+			return
+		}
+		var name string
+		if err := tx.QueryRowContext(ctx, `DELETE FROM engagements WHERE id=$1 RETURNING name`, id).Scan(&name); err != nil {
+			fail()
+			return
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO collaboration_audit(actor_id,action,subject) VALUES ($1,'engagement.delete',$2)`, u.ID, fmt.Sprintf("#%d %s", id, name)); err != nil {
+			fail()
+			return
+		}
+		removed = append(removed, id)
+	}
+	if target > 0 && len(removed) == 0 {
+		writeErr(w, 409, "Only empty, non-default engagements can be removed")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		fail()
+		return
+	}
+	writeJSON(w, 200, map[string]any{"removed": removed})
+}
+
 func (s *Server) getEngagement(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.engagement(w, r, 1)
 	if !ok {
@@ -229,7 +337,7 @@ func (s *Server) updateEngagement(w http.ResponseWriter, r *http.Request) {
 		EndsOn      *string         `json:"ends_on"`
 		Settings    json.RawMessage `json:"settings"`
 	}
-	if decode(r, &q) != nil || strings.TrimSpace(q.Name) == "" || len(q.Name) > 200 || !validEngagementSettings(q.Settings) {
+	if decode(r, &q) != nil || strings.TrimSpace(q.Name) == "" || len(q.Name) > 200 || !validEngagementSettings(q.Settings) || (q.CompanyID != nil && *q.CompanyID < 0) {
 		writeErr(w, 400, "Invalid engagement settings")
 		return
 	}
@@ -237,7 +345,7 @@ func (s *Server) updateEngagement(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "Company association requires administrator")
 		return
 	}
-	s.collabMutation(w, r, id, "engagement.update", strconv.FormatInt(id, 10), `UPDATE engagements SET name=$2,description=$3,status=$4,starts_on=$5::date,ends_on=$6::date,settings=$7,company_id=COALESCE($8,company_id) WHERE id=$1`, id, q.Name, q.Description, q.Status, q.StartsOn, q.EndsOn, string(q.Settings), q.CompanyID)
+	s.collabMutation(w, r, id, "engagement.update", strconv.FormatInt(id, 10), `UPDATE engagements SET name=$2,description=$3,status=$4,starts_on=$5::date,ends_on=$6::date,settings=$7,company_id=CASE WHEN $8::bigint IS NULL THEN company_id ELSE NULLIF($8,0) END WHERE id=$1`, id, q.Name, q.Description, q.Status, q.StartsOn, q.EndsOn, string(q.Settings), q.CompanyID)
 }
 func validEngagementSettings(raw json.RawMessage) bool {
 	var p map[string]json.RawMessage
@@ -328,9 +436,104 @@ func (s *Server) engagementTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, offset := collabPage(r)
 	q := r.URL.Query()
-	const where = `engagement_id=$1 AND deleted_at IS NULL AND (name ILIKE $4 OR description ILIKE $4 OR goal ILIKE $4) AND ($5='' OR status=$5)`
-	s.collabJSON(w, r, `SELECT jsonb_build_object('total',(SELECT count(*) FROM tasks WHERE `+where+`),'items',COALESCE(jsonb_agg(x),'[]')) FROM (SELECT id,name,description,goal,status,created_at,updated_at,archived_at FROM tasks WHERE `+where+` ORDER BY id DESC LIMIT $2 OFFSET $3) x`, id, limit, offset, "%"+q.Get("q")+"%", q.Get("status"))
+	const where = `engagement_id=$1 AND deleted_at IS NULL AND (name ILIKE $2 OR description ILIKE $2 OR goal ILIKE $2)`
+	const status = `effective_task_status(status,paused,queued)`
+	const columns = `id,name,description,goal,` + status + `,created_at,updated_at,archived_at`
+	fail := func() { writeErr(w, 503, errDataSourceUnavailable) }
+	ctx := r.Context()
+	search := "%" + q.Get("q") + "%"
+	tx, err := s.m.pg.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		fail()
+		return
+	}
+	defer tx.Rollback()
+
+	total := 0
+	var rows *sql.Rows
+	if filter := q.Get("status"); filter != "" {
+		// Runtime state can refine persisted status. Scan only IDs and statuses,
+		// and retain only the matching IDs on the requested page.
+		candidates, err := tx.QueryContext(ctx, `SELECT id,`+status+` FROM tasks WHERE `+where+` ORDER BY id DESC`, id, search)
+		if err != nil {
+			fail()
+			return
+		}
+		ids := make([]int64, 0, limit)
+		for candidates.Next() {
+			var taskID int64
+			var persisted string
+			if err := candidates.Scan(&taskID, &persisted); err != nil {
+				candidates.Close()
+				fail()
+				return
+			}
+			if s.engagementTaskStatus(taskID, persisted) == filter {
+				if total >= offset && len(ids) < limit {
+					ids = append(ids, taskID)
+				}
+				total++
+			}
+		}
+		if err := candidates.Close(); err != nil || candidates.Err() != nil {
+			fail()
+			return
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT `+columns+` FROM tasks WHERE id=ANY($1::bigint[]) ORDER BY id DESC`, ids)
+		if err != nil {
+			fail()
+			return
+		}
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tasks WHERE `+where, id, search).Scan(&total); err != nil {
+			fail()
+			return
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT `+columns+` FROM tasks WHERE `+where+` ORDER BY id DESC LIMIT $3 OFFSET $4`, id, search, limit, offset)
+		if err != nil {
+			fail()
+			return
+		}
+	}
+	defer rows.Close()
+	type item struct {
+		ID          int64  `json:"id"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Goal        string `json:"goal"`
+		Status      string `json:"status"`
+		CreatedAt   any    `json:"created_at"`
+		UpdatedAt   any    `json:"updated_at"`
+		ArchivedAt  any    `json:"archived_at"`
+	}
+	items := make([]item, 0, limit)
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.ID, &it.Name, &it.Description, &it.Goal, &it.Status, &it.CreatedAt, &it.UpdatedAt, &it.ArchivedAt); err != nil {
+			fail()
+			return
+		}
+		if filter := q.Get("status"); filter != "" {
+			it.Status = filter
+		} else {
+			it.Status = s.engagementTaskStatus(it.ID, it.Status)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		fail()
+		return
+	}
+	writeJSON(w, 200, map[string]any{"total": total, "items": items})
 }
+
+func (s *Server) engagementTaskStatus(id int64, persisted string) string {
+	if t, ok := s.m.Task(strconv.FormatInt(id, 10)); ok && s.engine != nil {
+		return s.resolvedTaskStatus(t)
+	}
+	return persisted
+}
+
 func (s *Server) assignEngagementTask(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.engagement(w, r, 3)
 	if !ok {
@@ -345,9 +548,17 @@ func (s *Server) assignEngagementTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "Not found")
 		return
 	}
+	s.m.taskStateMu.Lock()
+	defer s.m.taskStateMu.Unlock()
 	// Source relations can expose another engagement through execution context.
 	// Only isolated, stopped tasks may move between engagements.
 	s.collabMutation(w, r, id, "task.assign", r.PathValue("tid"), `UPDATE tasks t SET engagement_id=$2 WHERE id=$1 AND deleted_at IS NULL AND status<>'running' AND NOT EXISTS(SELECT 1 FROM task_relations WHERE task_id=t.id OR source_task_id=t.id)`, tid, id)
+	var got int64
+	if err := s.m.pg.QueryRow(`SELECT engagement_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, tid).Scan(&got); err == nil && got == id {
+		if t, ok := s.m.Task(strconv.FormatInt(tid, 10)); ok {
+			t.updateLifecycle(func(state *taskLifecycleState) { state.EngagementID = id })
+		}
+	}
 }
 
 func (s *Server) engagementFindings(w http.ResponseWriter, r *http.Request) {
@@ -368,18 +579,52 @@ func (s *Server) engagementSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := requestUser(r)
-	s.collabJSON(w, r, `WITH t AS (SELECT id,status FROM tasks WHERE engagement_id=$1 AND deleted_at IS NULL),
+	var raw json.RawMessage
+	err := s.m.pg.QueryRowContext(r.Context(), `WITH t AS (SELECT id FROM tasks WHERE engagement_id=$1 AND deleted_at IS NULL),
 f AS (SELECT f.severity,f.status,f.verification_status FROM findings f JOIN t ON t.id=f.task_id),
 rp AS (SELECT status,approved_at FROM saved_reports WHERE engagement_id=$1)
 SELECT jsonb_build_object(
- 'tasks',(SELECT COALESCE(jsonb_object_agg(status,n),'{}') FROM (SELECT status,count(*) n FROM t GROUP BY status) x),
  'severity',(SELECT COALESCE(jsonb_object_agg(severity,n),'{}') FROM (SELECT severity,count(*) n FROM f GROUP BY severity) x),
  'findings',(SELECT COALESCE(jsonb_object_agg(status,n),'{}') FROM (SELECT status,count(*) n FROM f GROUP BY status) x),
  'verification',(SELECT COALESCE(jsonb_object_agg(verification_status,n),'{}') FROM (SELECT verification_status,count(*) n FROM f GROUP BY verification_status) x),
  'reports',(SELECT COALESCE(jsonb_object_agg(status,n),'{}') FROM (SELECT status,count(*) n FROM rp GROUP BY status) x),
  'approved_reports',(SELECT count(*) FROM rp WHERE approved_at IS NOT NULL),
  'threads',(SELECT count(*) FROM discussion_threads WHERE engagement_id=$1 AND (kind<>'private_ai' OR owner_id=$2 OR $3)),
- 'members',(SELECT count(*) FROM engagement_members WHERE engagement_id=$1))`, eid, u.ID, u.Admin)
+ 'members',(SELECT count(*) FROM engagement_members WHERE engagement_id=$1))`, eid, u.ID, u.Admin).Scan(&raw)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	taskCounts := map[string]int{}
+	rows, err := s.m.pg.QueryContext(r.Context(), `SELECT id,status FROM tasks WHERE engagement_id=$1 AND deleted_at IS NULL`, eid)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tid int64
+		var status string
+		if err := rows.Scan(&tid, &status); err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if t, ok := s.m.Task(strconv.FormatInt(tid, 10)); ok {
+			status = s.resolvedTaskStatus(t)
+		}
+		taskCounts[status]++
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	out["tasks"] = taskCounts
+	writeJSON(w, 200, out)
 }
 func (s *Server) engagementAssets(w http.ResponseWriter, r *http.Request) {
 	eid, ok := s.engagement(w, r, 1)

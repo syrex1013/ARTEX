@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"strings"
 	"time"
@@ -245,7 +246,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		// notify.Filter.Validate for details: a typo in the threshold would
 		// silently disable the filter into delivering everything, so it must be
 		// blocked at the entry point.
-		if err := req.Filter.Validate(); err != nil {
+		if err := req.Filter.ValidateForKind(ch.Kind); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -354,12 +355,22 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		ch.RatePerMin = *req.RatePerMin
 	}
 	if req.Filter != nil {
-		if err := req.Filter.Validate(); err != nil {
+		if err := req.Filter.ValidateForKind(ch.Kind); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
 		raw, _ := json.Marshal(req.Filter)
 		ch.Filter = raw
+	} else if req.Kind != nil && *req.Kind != current.Kind {
+		// Kind changed without a new filter: validate the stored filter against the new kind.
+		var stored notify.Filter
+		if len(current.Filter) > 0 {
+			_ = json.Unmarshal(current.Filter, &stored)
+		}
+		if err := stored.ValidateForKind(ch.Kind); err != nil {
+			writeErr(w, 400, fmt.Sprintf("stored filter incompatible with new channel type: %s", err))
+			return
+		}
 	}
 
 	// Going through SetNotificationChannelEnabled instead of the plain
@@ -540,4 +551,27 @@ func notifyChannelLookupErr(w http.ResponseWriter, err error) {
 		return
 	}
 	writeErr(w, 500, err.Error())
+}
+
+// notifyPreview renders locally without sending or resolving credentials.
+func (s *Server) notifyPreview(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Template string          `json:"template"`
+		Snapshot notify.Snapshot `json:"snapshot"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&q); err != nil {
+		writeErr(w, 400, "invalid preview request")
+		return
+	}
+	e := q.Snapshot
+	item := notify.Item{Event: e, Name: e.Name, Summary: e.Summary, Severity: e.Severity, VulnClass: e.VulnClass, FromStatus: e.FromStatus, ToStatus: e.ToStatus}
+	if s.m != nil && s.m.pg != nil {
+		item.DetailURL = s.notifierBaseURL(s.m.pg)
+	}
+	rendered, _, err := notify.RenderTelegram(q.Template, notify.Message{Items: []notify.Item{item}})
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"html": rendered, "text": html.UnescapeString(rendered)})
 }

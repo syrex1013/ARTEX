@@ -320,6 +320,12 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
+	// The resume Notify is an edge round, and quiet mode drops edge rounds while
+	// the open-goal fingerprint is unchanged. A pause happened mid-plan, so the
+	// recorded fingerprint is stale input: forget it, or the resumed task idles
+	// until the heartbeat (>=10 min). Drop it under deleteMu-so-locked callers
+	// (BeginDelete) keep their own barrier semantics untouched.
+	e.goalFP.Delete(t.ID)
 	t.Notify()
 }
 

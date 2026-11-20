@@ -246,7 +246,7 @@ func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, fin
 		return false
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3)`,
-		kind, findingID, string(raw)); err != nil {
+		kind, nullableFindingID(findingID), string(raw)); err != nil {
 		log.Printf("[notify] failed to write delivery event finding=%d (finding record unaffected): %v", findingID, err)
 		// Roll back to the savepoint, rescuing the transaction from the aborted state.
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT notify_event`); rbErr != nil {
@@ -269,7 +269,7 @@ func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID in
 	}
 	var id int64
 	err = d.QueryRowContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3) RETURNING id`,
-		kind, findingID, string(raw)).Scan(&id)
+		kind, nullableFindingID(findingID), string(raw)).Scan(&id)
 	return id, err
 }
 
@@ -302,7 +302,7 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	if err != nil {
 		return 0, 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, finding_id, snapshot FROM notification_events
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, COALESCE(finding_id,0), snapshot, created_at FROM notification_events
 WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	if err != nil {
 		return 0, 0, err
@@ -313,7 +313,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	)
 	for rows.Next() {
 		var ev NotificationEvent
-		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.FindingID, &ev.Snapshot); err != nil {
+		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.FindingID, &ev.Snapshot, &ev.CreatedAt); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
@@ -326,6 +326,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		// kind follows the row value: the copy inside the snapshot is for rendering and may
 		// have been written by an old version.
 		snap.Kind = ev.Kind
+		snap.EventID = ev.ID
 		events = append(events, ev)
 		parsedSnaps = append(parsedSnaps, snap)
 	}
@@ -344,7 +345,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	var toInsert []pending
 	for i, snap := range parsedSnaps {
 		for _, ch := range channels {
-			if !notify.Match(notify.ParseFilter(ch.Filter), snap) {
+			if events[i].CreatedAt.Before(ch.CreatedAt) || !notify.Match(notify.ParseFilter(ch.Filter), snap) {
 				continue
 			}
 			toInsert = append(toInsert, pending{eventID: events[i].ID, channelID: ch.ID})
@@ -359,7 +360,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			vals = append(vals, fmt.Sprintf("($%d,$%d)", len(args)+1, len(args)+2))
 			args = append(args, p.eventID, p.channelID)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ",")+` ON CONFLICT(event_id,channel_id) DO NOTHING`, args...); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -381,7 +382,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 // There are very few, so no pagination and no cache — a cache would introduce the
 // extra timing question of "when does a config change take effect".
 func listEnabledNotificationChannelsTx(ctx context.Context, tx *sql.Tx) ([]*NotificationChannel, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, config, mode, filter, rate_per_min
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, config, mode, filter, rate_per_min, created_at
 FROM notification_channels WHERE enabled ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -390,7 +391,7 @@ FROM notification_channels WHERE enabled ORDER BY id`)
 	out := []*NotificationChannel{}
 	for rows.Next() {
 		var c NotificationChannel
-		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &c)
@@ -514,9 +515,11 @@ func SetFindingStatusTx(ctx context.Context, tx *sql.Tx, id int64, status string
 		taskID                             sql.NullInt64
 		assetIDs                           []byte
 	)
-	scanErr := tx.QueryRowContext(ctx, `SELECT vulnclass, name, severity, summary, task_id, asset_ids, status
-FROM findings WHERE id=$1 FOR UPDATE`, id).
-		Scan(&vulnclass, &name, &severity, &summary, &taskID, &assetIDs, &from)
+	var engagementID sql.NullInt64
+	scanErr := tx.QueryRowContext(ctx, `SELECT f.vulnclass, f.name, f.severity, f.summary, f.task_id, f.asset_ids, f.status, t.engagement_id
+FROM findings f LEFT JOIN tasks t ON t.id = f.task_id
+WHERE f.id=$1 FOR UPDATE OF f`, id).
+		Scan(&vulnclass, &name, &severity, &summary, &taskID, &assetIDs, &from, &engagementID)
 	if scanErr == sql.ErrNoRows {
 		return "", false, false, false, nil
 	}
@@ -535,16 +538,17 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	var assets []int64
 	_ = json.Unmarshal(assetIDs, &assets)
 	notified = RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, id, notify.Snapshot{
-		Kind:       notify.EventFindingStatusChanged,
-		FindingID:  id,
-		TaskID:     taskID.Int64,
-		VulnClass:  vulnclass,
-		Name:       name,
-		Severity:   severity,
-		Summary:    summary,
-		AssetIDs:   assets,
-		FromStatus: from,
-		ToStatus:   status,
+		Kind:         notify.EventFindingStatusChanged,
+		FindingID:    id,
+		TaskID:       taskID.Int64,
+		EngagementID: engagementID.Int64,
+		VulnClass:    vulnclass,
+		Name:         name,
+		Severity:     severity,
+		Summary:      summary,
+		AssetIDs:     assets,
+		FromStatus:   from,
+		ToStatus:     status,
 	})
 	return from, true, true, notified, nil
 }
@@ -576,4 +580,11 @@ func (d *DB) NotificationStatsSnapshot(ctx context.Context) (*NotificationStats,
 		return nil, err
 	}
 	return &s, nil
+}
+
+func nullableFindingID(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
 }

@@ -26,3 +26,9 @@ bench/seed_v2.sh
 .agents
 .env.*
 *.private.json
+
+# Local migration artifacts
+/handoff.md
+/tmp/
+/apply_result.txt
+/migrate_result.txt

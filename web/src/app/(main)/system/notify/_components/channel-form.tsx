@@ -138,6 +138,13 @@ export function ConfigField({
 // FilterSummary condenses the filter into one line so the card shows what a channel pushes without expanding it.
 export function FilterSummary({ filter }: { filter: NotificationFilter }) {
   const parts: string[] = [];
+  if (filter.events?.length) parts.push(filter.events.map((event) => event.replaceAll("_", " ")).join(", "));
+  if (filter.engagement_ids?.length) parts.push(`${filter.engagement_ids.length} engagements`);
+  if (filter.task_statuses?.length) parts.push(`status: ${filter.task_statuses.join(", ")}`);
+  if (filter.severities?.length) parts.push(filter.severities.join(", "));
+  if (filter.chat_contexts?.length) parts.push(`${filter.chat_contexts.join(", ")} chat`);
+  if (filter.thread_ids?.length) parts.push(`${filter.thread_ids.length} threads`);
+  if (filter.text?.length) parts.push(`${filter.text.length} text matches`);
   if (filter.min_severity) {
     parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
   }

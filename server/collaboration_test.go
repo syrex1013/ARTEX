@@ -172,6 +172,39 @@ func TestCollaborationAccessAndImmediateRevocation(t *testing.T) {
 	}
 }
 
+func TestEngagementListSearchPaginationAuthorization(t *testing.T) {
+	s, _ := collaborationFixture(t)
+	uid, token := collaborationUser(t, s, "pager", false)
+	_, adminToken := collaborationUser(t, s, "pager-admin", true)
+	for i := 0; i < 55; i++ {
+		name := fmt.Sprintf("Paged engagement %02d", i)
+		collaborationEngagement(t, s, name, uid, "viewer")
+	}
+	if _, err := s.m.pg.Exec(`INSERT INTO engagements(name,description) VALUES('Hidden needle','secret')`); err != nil {
+		t.Fatal(err)
+	}
+	first := collaborationRequest(s, token, "GET", "/api/collab/engagements?page=1&limit=50&q=Paged", "")
+	if first.Code != http.StatusOK {
+		t.Fatalf("page1=%d", first.Code)
+	}
+	var page1 []map[string]any
+	if err := json.Unmarshal(first.Body.Bytes(), &page1); err != nil || len(page1) != 50 {
+		t.Fatalf("page1 len=%d err=%v", len(page1), err)
+	}
+	second := collaborationRequest(s, token, "GET", "/api/collab/engagements?page=2&limit=50&q=Paged", "")
+	var page2 []map[string]any
+	if err := json.Unmarshal(second.Body.Bytes(), &page2); err != nil || len(page2) != 5 {
+		t.Fatalf("page2 len=%d err=%v", len(page2), err)
+	}
+	if strings.Contains(first.Body.String()+second.Body.String(), "Hidden needle") {
+		t.Fatal("hidden engagement leaked")
+	}
+	adminPage := collaborationRequest(s, adminToken, "GET", "/api/collab/engagements?page=1&limit=50&q=Hidden", "")
+	if adminPage.Code != http.StatusOK || !strings.Contains(adminPage.Body.String(), "Hidden needle") {
+		t.Fatalf("admin search=%d %s", adminPage.Code, adminPage.Body.String())
+	}
+}
+
 type collaborationProvider struct {
 	calls   atomic.Int64
 	gate    chan struct{}
@@ -348,6 +381,50 @@ func TestCollaborationHumanChatPrivateAndDeduplicated(t *testing.T) {
 	if w := collaborationRequest(s, at, "GET", fmt.Sprintf("%s/%d/attachments/%s", base, shared, aid), ""); w.Code != 404 {
 		t.Fatalf("wrong thread download=%d", w.Code)
 	}
+}
+
+func TestTeamChatAuthIsolationAndDeduplication(t *testing.T) {
+	s, _ := collaborationFixture(t)
+	a, at := collaborationUser(t, s, "team-owner", false)
+	b, bt := collaborationUser(t, s, "team-member", false)
+	var tid int64
+	w := collaborationRequest(s, at, "POST", "/api/collab/team/threads", `{"title":"Team"}`)
+	if w.Code != 201 {
+		t.Fatalf("create=%d %s", w.Code, w.Body.String())
+	}
+	if err := s.m.pg.QueryRow(`SELECT id FROM discussion_threads WHERE engagement_id IS NULL ORDER BY id DESC LIMIT 1`).Scan(&tid); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/collab/team/threads/%d/messages", tid)
+	body := fmt.Sprintf(`{"body":"hello","client_id":%q}`, uuid.NewString())
+	for i := 0; i < 2; i++ {
+		if w = collaborationRequest(s, bt, "POST", path, body); w.Code != 201 {
+			t.Fatalf("send=%d", w.Code)
+		}
+	}
+	var n int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM discussion_messages WHERE thread_id=$1`, tid).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("dedup=%d err=%v", n, err)
+	}
+	if _, err := s.m.pg.Exec(`INSERT INTO discussion_threads(engagement_id,owner_id,title,kind) VALUES(NULL,$1,'AI','shared_ai')`, a); err == nil {
+		t.Fatal("global AI thread accepted")
+	}
+	if _, err := s.m.pg.Exec(`UPDATE local_users SET enabled=false WHERE id=$1`, b); err != nil {
+		t.Fatal(err)
+	}
+	if w = collaborationRequest(s, bt, "GET", "/api/collab/team/threads", ""); w.Code != 401 {
+		t.Fatalf("disabled=%d", w.Code)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE local_users SET enabled=true WHERE id=$1`, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE user_sessions SET revoked_at=now() WHERE user_id=$1`, b); err != nil {
+		t.Fatal(err)
+	}
+	if w = collaborationRequest(s, bt, "GET", "/api/collab/team/threads", ""); w.Code != 401 {
+		t.Fatalf("revoked=%d", w.Code)
+	}
+	_ = at
 }
 func TestCollaborationRedactionAndPreferences(t *testing.T) {
 	input := []byte(`{"id":9007199254740993,"text":"Cookie: private-cookie\nAuthorization: Bearer topsecret\npassword=also-secret","url":"https://user:pass@example.test/path","known":"stored-password"}`)
@@ -598,6 +675,19 @@ func TestCollaborationWorkspaceFiltersAndSummary(t *testing.T) {
 			t.Fatalf("%s total=%v want %v", path, got, want)
 		}
 	}
+	for path, want := range map[string]int{
+		"tasks?page=2&limit=1": 1, "tasks?status=created&page=2&limit=1": 1,
+		"tasks?page=3&limit=1": 0, "tasks?status=done": 0,
+	} {
+		w := collaborationRequest(s, token, "GET", fmt.Sprintf("/api/collab/engagements/%d/%s", eid, path), "")
+		var page struct{ Items []struct{ ID int64 } }
+		if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != 200 || err != nil || page.Items == nil || len(page.Items) != want {
+			t.Fatalf("%s expected %d items: status=%d body=%s", path, want, w.Code, w.Body.String())
+		}
+		if want == 1 && page.Items[0].ID != task.ID {
+			t.Fatalf("%s expected the older task %d, got %d", path, task.ID, page.Items[0].ID)
+		}
+	}
 	w := collaborationRequest(s, token, "GET", fmt.Sprintf("/api/collab/engagements/%d/summary", eid), "")
 	var sum struct {
 		Tasks, Severity, Verification map[string]int
@@ -612,5 +702,89 @@ func TestCollaborationWorkspaceFiltersAndSummary(t *testing.T) {
 	_, other := collaborationUser(t, s, "outsider", false)
 	if w := collaborationRequest(s, other, "GET", fmt.Sprintf("/api/collab/engagements/%d/summary", eid), ""); w.Code != 404 {
 		t.Fatalf("outsider summary status=%d", w.Code)
+	}
+}
+
+func TestEngagementManagementRemovesOnlyEmpty(t *testing.T) {
+	s, _ := collaborationFixture(t)
+	adminID, admin := collaborationUser(t, s, "engagement-admin", true)
+	managerID, manager := collaborationUser(t, s, "engagement-manager", false)
+	const base = "/api/collab/engagements"
+	request := func(token, method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := collaborationRequest(s, token, method, base+path, body)
+		if w.Code != want {
+			t.Fatalf("%s %s status=%d want=%d body=%s", method, path, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+	path := func(id int64) string { return "/" + strconv.FormatInt(id, 10) }
+	create := func() int64 {
+		t.Helper()
+		w := request(admin, "POST", "", `{"name":"New workspace","description":"Empty fixture"}`, 201)
+		var result struct{ ID int64 }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.ID == 0 {
+			t.Fatalf("create response: %s", w.Body.String())
+		}
+		return result.ID
+	}
+	first, second, third := create(), create(), create()
+	request(admin, "PATCH", path(first), `{"name":"Renamed","description":"Scopes","status":"planned","starts_on":"2026-09-01","settings":{"notifications":true}}`, 200)
+	request(admin, "PUT", path(first)+"/members/"+strconv.FormatInt(managerID, 10), `{"role":"manager"}`, 200)
+	request(manager, "DELETE", path(first), "", 403)
+	request(manager, "DELETE", "/empty", "", 403)
+
+	task, err := s.m.CreateTaskWithOptions("fixture", "inspect saved test results", db.TaskCreateOptions{EngagementID: second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.engine = NewEngine(s.m)
+	stop, readerDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				taskDTO(task, "created")
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-readerDone
+	})
+	for _, id := range []int64{third, second, third} {
+		request(admin, "PUT", path(id)+"/tasks/"+task.ID, "", 200)
+	}
+	if got := taskDTO(task, "created").EngagementID; got != third {
+		t.Fatalf("task ownership=%d, want %d", got, third)
+	}
+	request(admin, "DELETE", path(third), "", 409)
+
+	thread := collaborationEngagement(t, s, "Discussion only", adminID, "manager")
+	if _, err := s.m.pg.Exec(`INSERT INTO discussion_threads(engagement_id,owner_id,title,kind) VALUES($1,$2,'Preserve thread','discussion')`, thread, adminID); err != nil {
+		t.Fatal(err)
+	}
+	var legacy int64
+	if err := s.m.pg.QueryRow(`SELECT legacy_engagement_id()`).Scan(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	request(admin, "DELETE", path(legacy), "", 409)
+	request(admin, "DELETE", path(first), "", 200)
+	request(admin, "GET", path(first), "", 404)
+	w := request(admin, "DELETE", "/empty", "", 200)
+	var result struct{ Removed []int64 }
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Removed) != 1 || result.Removed[0] != second {
+		t.Fatalf("bulk cleanup: %s", w.Body.String())
+	}
+	for _, id := range []int64{legacy, third, thread} {
+		request(admin, "GET", path(id), "", 200)
+	}
+	var history int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM collaboration_audit WHERE engagement_id IS NULL AND (action='engagement.delete' OR (action='engagement.update' AND subject LIKE $1))`,
+		fmt.Sprintf("[engagement #%d] %%", first)).Scan(&history); err != nil || history != 3 {
+		t.Fatalf("retained audit records=%d err=%v", history, err)
 	}
 }

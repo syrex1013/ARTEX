@@ -21,8 +21,8 @@ import {
   type ThreadAttachment,
 } from "@/lib/collaboration";
 
-export function EngagementDiscussion({ id }: { id: number }) {
-  const base = engagementPath(id);
+export function EngagementDiscussion({ id, team = false }: { id?: number; team?: boolean }) {
+  const base = team ? "/collab/team" : engagementPath(id ?? 0);
   const [threads, setThreads] = useState<DiscussionThread[]>([]);
   const [selected, setSelected] = useState<DiscussionThread | null>(null);
   const [title, setTitle] = useState("");
@@ -47,8 +47,14 @@ export function EngagementDiscussion({ id }: { id: number }) {
   async function create() {
     setBusy(true);
     try {
-      await mutation(`${base}/threads`, "POST", { title, kind });
+      const created = await mutation<{ id?: number }>(`${base}/threads`, "POST", { title, kind });
       setTitle("");
+      setPage(1);
+      if (created.id) {
+        const list = await http<DiscussionThread[]>(`${base}/threads?page=1&limit=25`);
+        setThreads(list);
+        setSelected(list.find((thread) => thread.id === created.id) ?? null);
+      }
       setRevision((r) => r + 1);
     } catch (e) {
       setError((e as Error).message);
@@ -60,7 +66,7 @@ export function EngagementDiscussion({ id }: { id: number }) {
     <div className="grid gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
       <Card>
         <CardHeader>
-          <CardTitle>Discussion threads</CardTitle>
+          <CardTitle>{team ? "Team discussion" : "Engagement discussion"}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <form
@@ -78,16 +84,18 @@ export function EngagementDiscussion({ id }: { id: number }) {
               required
               maxLength={200}
             />
-            <select
-              aria-label="Thread visibility"
-              className="w-full rounded-md border bg-background p-2 text-sm"
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-            >
-              <option value="discussion">Shared human discussion</option>
-              <option value="shared_ai">Shared AI conversation</option>
-              <option value="private_ai">Private AI conversation</option>
-            </select>
+            {!team && (
+              <select
+                aria-label="Thread visibility"
+                className="w-full rounded-md border bg-background p-2 text-sm"
+                value={kind}
+                onChange={(e) => setKind(e.target.value)}
+              >
+                <option value="discussion">Shared human discussion</option>
+                <option value="shared_ai">Shared AI conversation</option>
+                <option value="private_ai">Private AI conversation</option>
+              </select>
+            )}
             <Button disabled={busy}>Create thread</Button>
           </form>
           {error && (
@@ -121,14 +129,14 @@ export function EngagementDiscussion({ id }: { id: number }) {
         </CardContent>
       </Card>
       {selected ? (
-        <ThreadMessages key={selected.id} base={base} thread={selected} />
+        <ThreadMessages key={selected.id} base={base} thread={selected} team={team} />
       ) : (
         <p className="p-5 text-muted-foreground">Select a thread. Human messages never invoke AI.</p>
       )}
     </div>
   );
 }
-function ThreadMessages({ base, thread }: { base: string; thread: DiscussionThread }) {
+function ThreadMessages({ base, thread, team = false }: { base: string; thread: DiscussionThread; team?: boolean }) {
   const path = `${base}/threads/${thread.id}`;
   const user = useCurrentUser();
   const [messages, setMessages] = useState<DiscussionMessage[]>([]);
@@ -163,9 +171,15 @@ function ThreadMessages({ base, thread }: { base: string; thread: DiscussionThre
       http<ThreadAttachment[]>(`${path}/attachments`, { signal: controller.signal }).then((list) => {
         if (!controller.signal.aborted) setAttachments(list);
       }),
-      http<{ items: EngagementTask[] }>(`${base}/tasks?limit=200`, { signal: controller.signal }).then((result) => {
-        if (!controller.signal.aborted) setTasks(result.items);
-      }),
+      ...(team
+        ? []
+        : [
+            http<{ items: EngagementTask[] }>(`${base}/tasks?limit=200`, { signal: controller.signal }).then(
+              (result) => {
+                if (!controller.signal.aborted) setTasks(result.items);
+              },
+            ),
+          ]),
     ]).then((results) => {
       if (!controller.signal.aborted) {
         const failed = results.find((r) => r.status === "rejected");
@@ -174,7 +188,7 @@ function ThreadMessages({ base, thread }: { base: string; thread: DiscussionThre
       }
     });
     return () => controller.abort();
-  }, [path, base, page]);
+  }, [path, base, page, team]);
   useEffect(() => {
     let stream: EventSource | undefined;
     let stopped = false;
@@ -331,7 +345,7 @@ function ThreadMessages({ base, thread }: { base: string; thread: DiscussionThre
           <Button disabled={busy || !body.trim()} onClick={() => void send(false)}>
             Send to people
           </Button>
-          {thread.kind !== "discussion" && (
+          {!team && thread.kind !== "discussion" && (
             <Button
               variant="secondary"
               disabled={busy || !body.trim() || !selected.length}
@@ -341,7 +355,7 @@ function ThreadMessages({ base, thread }: { base: string; thread: DiscussionThre
             </Button>
           )}
         </div>
-        {thread.kind !== "discussion" && (
+        {!team && thread.kind !== "discussion" && (
           <fieldset className="flex flex-wrap gap-3">
             <legend className="mb-2 text-sm">Authorized tasks for AI context</legend>
             {tasks.map((t) => (

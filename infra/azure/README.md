@@ -21,3 +21,59 @@ After deployment, check `/api/health`, fresh login, membership isolation, report
 This deployment uses the existing Azure for Students subscription with its native `subscriptionPolicies.spendingLimit` verified as `On`. No pay-as-you-go upgrade or spending-limit removal is authorized. Student credits can be consumed; when credits are exhausted or expire, Azure disables services. This is a credit-funded service with a hard spending stop, not a promise of perpetual free uptime. Azure budgets/alerts alone are not a hard stop.
 
 Poland Central rejected both attempted Burstable B1ms and B2s PostgreSQL SKUs despite listing them in capabilities. The template uses General Purpose D2ds_v5 for the next provisioning attempt; this consumes credit faster. Keep the hard spending limit enabled.
+
+## Local-data cutover
+
+Revision `artex--0000010` (image `engfilter4-20261119-2130`) is active at
+`https://artex.lemonbush-180acb0a.polandcentral.azurecontainerapps.io`.
+Use these overrides when deploying another image:
+
+- Database: `artex_local_20261119_165707_final`
+- Data root: `/app/data/workspaces/local-20261119-165707` on the existing Azure Files share
+
+Revision `artex--sync-20261119-165707` cut over to this workspace after the full
+local-data migration on 2026-11-19 at 16:57 UTC. It carries all 9 local tasks
+(IDs 1-9), 828 assets, 89,436 activity rows, 1,280 exploration
+nodes and 2,346 edges; every nonterminal task is paused. All 15,886 required
+task, transcript and skill files matched their SHA-256 digests, and all 55
+table counts matched the source. The `dump_drive`, `analysis`, `noa`,
+`traffic`, `hashcat` and `apk` directories were intentionally excluded and
+remain only in the local copy and the backups below.
+
+The earlier `loot-20261119-154426` release (`artex--0000008`) is rollback-only.
+Its database `artex_local_20261119_154426` and data root
+`/app/data/workspaces/local-20261119-154426` contain the earlier eight-task import.
+
+The historical Azure dump in `backups/loot-20261119-154426/` contains
+`okecie hotel` (id 2) and `Britannia hotel` (id 3). The later `szpital legnica`
+label and task 9 assignment were migration changes. Recovery of the original
+hotel engagements remains pending.
+
+The global Tasks console filters by the header engagement selector using each
+task's `engagement_id`. Switching engagement changes the visible task list;
+new tasks still inherit the selected engagement. The same release overlays
+live engine status on `/api/collab/engagements/<id>/tasks` and `/summary`
+because pause/resume writes only the `paused` column while row `status`
+stays stale, and it clears a task's quiet-mode fingerprint on resume.
+
+Revisions `artex--0000009` and `artex--sync-20261119-165707` are deactivated.
+
+Rollback archives remain in `backups/loot-20261119-154426/` locally and
+`data/backups/loot-20261119-154426/` in Azure Files: `azure-before-local.dump`,
+`azure-data-before-local.tar.gz`, `local-final.dump` and `local-data.tar`.
+Second-migration archives are in `backups/sync-20261119-165707/` locally and
+`data/backups/sync-20261119-165707/` in Azure Files: `azure-before-sync.dump`,
+`final-local.dump`, `local-data.tar`, `local-skills.tar`,
+`artifact-sha256.json`, `subset-verification.json` and `rollback.json`.
+`artex_local_20261119_154426` and its workspace also remain intact.
+
+The original Azure database and workspace remain intact. Rollback requires
+stopping the current revision before restoring its predecessor, because the
+capture files must never have overlapping writers. Do not delete local
+`data/` or the PostgreSQL volume when stopping the local Compose stack.
+
+Release checks: authenticated Azure Loot inventory, visible Loot tree and
+controls, and `/api/health` succeeded. Local checks covered preview caps,
+gzip row-scan limits, range downloads, filters, secret masking, and creating
+an audited archive in a chosen folder. Loot regressions, Go build/vet and
+the static frontend build passed.

@@ -30,6 +30,9 @@ const (
 
 // Event kinds, corresponding to notification_events.kind.
 const (
+	EventTaskStatusChanged    = "task_status_changed"
+	EventApprovalRequested    = "approval_requested"
+	EventChatMessage          = "chat_message"
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
 )

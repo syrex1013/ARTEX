@@ -707,3 +707,31 @@ func TestListTasksOrderByIDDesc(t *testing.T) {
 		t.Fatalf("order=%v, want descending %v", seen, []int64{ids[2], ids[1], ids[0]})
 	}
 }
+
+func TestTaskEngagementIDRoundTrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	var eid int64
+	if err := d.QueryRow(`SELECT legacy_engagement_id()`).Scan(&eid); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTaskWithOptions("engagement-scoped", "goal", TaskCreateOptions{EngagementID: eid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	if task.EngagementID != eid {
+		t.Fatalf("create engagement_id=%d, want %d", task.EngagementID, eid)
+	}
+	got, err := d.GetTask(task.ID)
+	if err != nil || got == nil {
+		t.Fatalf("get: %+v err=%v", got, err)
+	}
+	if got.EngagementID != eid {
+		t.Fatalf("get engagement_id=%d, want %d", got.EngagementID, eid)
+	}
+}
