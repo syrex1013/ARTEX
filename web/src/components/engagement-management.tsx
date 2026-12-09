@@ -29,6 +29,14 @@ export function EngagementManagement({ compact = false }: { compact?: boolean })
   const [confirm, setConfirm] = useState<"all" | { id: number; name: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [h1Handle, setH1Handle] = useState("");
+  const [h1Preview, setH1Preview] = useState<{
+    handle: string;
+    inCount: number;
+    outCount: number;
+    ids: string[];
+  } | null>(null);
+  const [h1Busy, setH1Busy] = useState(false);
   const nameId = useId();
   const admin = user.role === "admin";
   if (!admin && engagement?.role !== "manager") return null;
@@ -39,6 +47,9 @@ export function EngagementManagement({ compact = false }: { compact?: boolean })
     setError("");
     try {
       const { id } = await mutation<{ id: number }>("/collab/engagements", "POST", {
+        ...(h1Preview && h1Preview.handle === h1Handle.trim().toLowerCase() && h1Handle.trim()
+          ? { hackerone_handle: h1Handle.trim() }
+          : {}),
         name: String(fields.get("name")).trim(),
         description: String(fields.get("description")).trim(),
       });
@@ -51,6 +62,31 @@ export function EngagementManagement({ compact = false }: { compact?: boolean })
       setError((cause as Error).message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function loadH1Preview() {
+    const handle = h1Handle.trim().toLowerCase();
+    if (!handle) return;
+    setH1Busy(true);
+    setError("");
+    try {
+      const res = await mutation<{
+        in_count: number;
+        out_count: number;
+        scope: { in_scope?: { identifier: string }[] };
+      }>("/collab/engagements/hackerone/preview", "POST", { handle });
+      setH1Preview({
+        handle,
+        inCount: res.in_count,
+        outCount: res.out_count,
+        ids: (res.scope.in_scope ?? []).slice(0, 10).map((e) => e.identifier),
+      });
+    } catch (cause) {
+      setH1Preview(null);
+      setError((cause as Error).message);
+    } finally {
+      setH1Busy(false);
     }
   }
 
@@ -184,6 +220,34 @@ export function EngagementManagement({ compact = false }: { compact?: boolean })
                 Description
               </label>
               <Textarea id={`${nameId}-description`} name="description" rows={3} />
+              <label htmlFor={`${nameId}-hackerone`} className="block text-sm">
+                HackerOne program handle (optional)
+              </label>
+              <div className="flex gap-2">
+                <Input
+                  id={`${nameId}-hackerone`}
+                  value={h1Handle}
+                  onChange={(e) => {
+                    setH1Handle(e.target.value);
+                    setH1Preview(null);
+                  }}
+                  placeholder="program-handle"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={h1Busy || !h1Handle.trim()}
+                  onClick={() => void loadH1Preview()}
+                >
+                  {h1Busy ? "Loading…" : "Load scope"}
+                </Button>
+              </div>
+              {h1Preview && (
+                <p role="status" className="text-muted-foreground text-sm">
+                  {h1Preview.inCount} in scope, {h1Preview.outCount} out of scope
+                  {h1Preview.ids.length > 0 ? `: ${h1Preview.ids.join(", ")}` : ""}
+                </p>
+              )}
               <div className="flex gap-2">
                 <Button
                   type="button"

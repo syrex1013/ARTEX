@@ -20,6 +20,16 @@ export interface Engagement {
   legacy?: boolean;
   starts_on: string | null;
   ends_on: string | null;
+  hackerone_handle?: string;
+  scope?: {
+    source?: string;
+    handle?: string;
+    fetched_at?: string;
+    in_scope?: { identifier: string; asset_type: string; bounty?: boolean }[];
+    out_scope?: { identifier: string; asset_type: string; bounty?: boolean }[];
+    unsupported?: number;
+  };
+  rules?: string;
   settings: {
     reporting_metadata?: Record<string, string>;
     default_report_model?: number;

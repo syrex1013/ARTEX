@@ -154,6 +154,11 @@ func collabPage(r *http.Request) (int, int) {
 func (s *Server) registerCollaborationRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/collab/engagements", s.listEngagements)
 	m.HandleFunc("POST /api/collab/engagements", s.createEngagement)
+	m.HandleFunc("POST /api/collab/engagements/hackerone/preview", s.hackerOnePreview)
+	m.HandleFunc("POST /api/collab/engagements/{eid}/hackerone/load", s.hackerOneLoad)
+	m.HandleFunc("GET /api/collab/engagements/{eid}/bugs", s.listBugs)
+	m.HandleFunc("POST /api/collab/engagements/{eid}/bugs", s.createBug)
+	m.HandleFunc("PATCH /api/collab/engagements/{eid}/bugs/{bid}", s.updateBug)
 	m.HandleFunc("DELETE /api/collab/engagements/empty", s.deleteEmptyEngagements)
 	m.HandleFunc("DELETE /api/collab/engagements/{eid}", s.deleteEmptyEngagements)
 	m.HandleFunc("GET /api/collab/engagements/{eid}", s.getEngagement)
@@ -186,10 +191,30 @@ func (s *Server) createEngagement(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "Administrator required")
 		return
 	}
-	var q struct{ Name, Description string }
+	var q struct {
+		Name            string `json:"name"`
+		Description     string `json:"description"`
+		HackerOneHandle string `json:"hackerone_handle"`
+	}
 	if decode(r, &q) != nil || strings.TrimSpace(q.Name) == "" || len(q.Name) > 200 {
 		writeErr(w, 400, "Engagement name required (maximum 200 bytes)")
 		return
+	}
+	h1Handle, h1Scope, h1Rules := "", "{}", ""
+	if strings.TrimSpace(q.HackerOneHandle) != "" {
+		handle, valid := normalizeH1Handle(q.HackerOneHandle)
+		if !valid {
+			writeErr(w, 400, "Invalid HackerOne program handle")
+			return
+		}
+		h1Handle = handle
+		sc, policy, err := fetchHackerOne(r.Context(), handle)
+		if err != nil {
+			writeH1FetchErr(w, handle, err)
+			return
+		}
+		raw, _ := json.Marshal(sc)
+		h1Scope, h1Rules = string(raw), policy
 	}
 	tx, err := s.m.pg.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -198,7 +223,7 @@ func (s *Server) createEngagement(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var id int64
-	err = tx.QueryRow(`INSERT INTO engagements(name,description) VALUES($1,$2) RETURNING id`, q.Name, q.Description).Scan(&id)
+	err = tx.QueryRow(`INSERT INTO engagements(name,description,hackerone_handle,scope,rules) VALUES($1,$2,$3,$4::jsonb,$5) RETURNING id`, q.Name, q.Description, h1Handle, h1Scope, h1Rules).Scan(&id)
 	if err == nil {
 		_, err = tx.Exec(`INSERT INTO engagement_members(engagement_id,user_id,role) VALUES($1,$2,'manager')`, id, u.ID)
 	}

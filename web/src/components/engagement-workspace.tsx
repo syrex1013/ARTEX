@@ -15,9 +15,9 @@ import {
 } from "@/app/(main)/function/findings/_components/findings-table";
 import { EngagementDiscussion } from "@/components/engagement-discussion";
 import { EngagementLoot } from "@/components/engagement-loot";
+import { EngagementManagement } from "@/components/engagement-management";
 import { type Engagement, useEngagement } from "@/components/engagement-provider";
 import { EngagementReports } from "@/components/engagement-reports";
-import { EngagementManagement } from "@/components/engagement-management";
 import { EngagementSettings } from "@/components/engagement-settings";
 import { FindingEvidenceEditor } from "@/components/finding-evidence-editor";
 import { StatusBadge, ToneDot } from "@/components/status-badge";
@@ -47,18 +47,20 @@ import {
   collaborationTime,
   type EngagementTask,
   engagementPath,
+  mutation,
   type SnapshotFinding,
 } from "@/lib/collaboration";
 import { statusMeta, toneDot } from "@/lib/status";
 import type { VerificationStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type View = "overview" | "tasks" | "findings" | "reports" | "discussion" | "settings" | "loot";
+type View = "overview" | "tasks" | "findings" | "bounty" | "reports" | "discussion" | "settings" | "loot";
 // Reports and discussion keep their own sidebar routes so the active nav item follows the tab.
 const VIEW_ROUTES: Record<View, string> = {
   overview: "/engagements",
   tasks: "/engagements?tab=tasks",
   findings: "/engagements?tab=findings",
+  bounty: "/engagements?tab=bounty",
   reports: "/reports",
   discussion: "/engagements?tab=discussion",
   settings: "/engagements?tab=settings",
@@ -142,6 +144,7 @@ function Workspace({ view }: { view?: View }) {
               <TabsTrigger value="tasks">Tasks</TabsTrigger>
               <TabsTrigger value="findings">Findings</TabsTrigger>
               <TabsTrigger value="reports">Reports</TabsTrigger>
+              <TabsTrigger value="bounty">Bug bounty</TabsTrigger>
               <TabsTrigger value="discussion">Discussion</TabsTrigger>
               <TabsTrigger value="loot">Loot</TabsTrigger>
               <TabsTrigger value="settings">Settings</TabsTrigger>
@@ -241,15 +244,18 @@ function EngagementContent({ engagement, active }: { engagement: Engagement; act
       <TabsContent value="findings">
         {active === "findings" && <FindingsTable id={id} editable={role !== "viewer"} />}
       </TabsContent>
+      <TabsContent value="bounty">
+        {active === "bounty" && (
+          <BountyBugs engagement={engagement} editable={role !== "viewer"} canLoad={role === "manager"} />
+        )}
+      </TabsContent>
       <TabsContent value="reports">
         <EngagementReports id={id} canGenerate={role !== "viewer"} canApprove={role === "manager"} />
       </TabsContent>
       <TabsContent value="discussion">
         <EngagementDiscussion id={id} />
       </TabsContent>
-      <TabsContent value="loot">
-        {active === "loot" && <EngagementLoot id={id} role={role} />}
-      </TabsContent>
+      <TabsContent value="loot">{active === "loot" && <EngagementLoot id={id} role={role} />}</TabsContent>
       <TabsContent value="settings">
         <EngagementSettings id={id} editable={role === "manager"} />
       </TabsContent>
@@ -912,5 +918,694 @@ function FindingsTable({ id, editable }: { id: number; editable: boolean }) {
         pageSizeOptions={[25, 50, 100]}
       />
     </Card>
+  );
+}
+
+const BUG_STATES = [
+  { value: "confirmed", label: "Confirmed" },
+  { value: "validating", label: "Validating" },
+  { value: "not_confirmed", label: "Not confirmed" },
+  { value: "false_positive", label: "False positive" },
+];
+
+interface BugRow {
+  id: number;
+  finding_id: number | null;
+  title: string;
+  asset: string;
+  severity: string;
+  state: string;
+  details: string;
+  hackerone_report_id: string;
+  bounty: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BugTemplate {
+  id: number;
+  name: string;
+  title: string;
+  asset: string;
+  severity: string;
+  state: string;
+  details: string;
+  hackerone_report_id: string;
+  bounty: string;
+  seed: boolean;
+}
+
+function BountyBugs({
+  engagement,
+  editable,
+  canLoad,
+}: {
+  engagement: Engagement;
+  editable: boolean;
+  canLoad: boolean;
+}) {
+  const { reload } = useEngagement();
+  const id = engagement.id;
+  const [search, setSearch] = useState("");
+  const [state, setState] = useState(ALL);
+  const [revision, setRevision] = useState(0);
+  const [selected, setSelected] = useState<BugRow | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [loadHandle, setLoadHandle] = useState("");
+  const [loadBusy, setLoadBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templateRevision, setTemplateRevision] = useState(0);
+  const templatesFetch = useFetch<BugTemplate[]>("/bug-templates", templateRevision);
+  const templates = templatesFetch.data ?? [];
+  const q = useDebounced(search);
+  const list = usePaged<BugRow>(`${engagementPath(id)}/bugs`, { q, state }, revision);
+  const rows = list.data?.items ?? [];
+  const scope = engagement.scope;
+  const bump = () => setRevision((v) => v + 1);
+
+  async function loadFromHackerOne() {
+    setLoadBusy(true);
+    setLoadError("");
+    try {
+      await mutation(`${engagementPath(id)}/hackerone/load`, "POST", { handle: loadHandle.trim() });
+      reload();
+    } catch (cause) {
+      setLoadError((cause as Error).message);
+    } finally {
+      setLoadBusy(false);
+    }
+  }
+
+  async function patchState(bug: BugRow, next: string) {
+    try {
+      await mutation(`${engagementPath(id)}/bugs/${bug.id}`, "PATCH", { state: next });
+      bump();
+    } catch (cause) {
+      toast.error((cause as Error).message);
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card className="gap-0 py-0">
+        <CardHeader className="py-3">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            HackerOne scope
+            {engagement.hackerone_handle && <Badge variant="secondary">{engagement.hackerone_handle}</Badge>}
+          </CardTitle>
+          <CardDescription>
+            {engagement.hackerone_handle
+              ? `${(scope?.in_scope ?? []).length} in scope, ${(scope?.out_scope ?? []).length} out of scope${scope?.fetched_at ? ` (loaded ${collaborationTime(scope.fetched_at)})` : ""}. Agents are blocked from targets outside this scope.`
+              : "No HackerOne scope loaded for this engagement."}
+          </CardDescription>
+        </CardHeader>
+        {canLoad && (
+          <CardContent className="space-y-2 pb-4">
+            <div className="flex flex-wrap gap-2">
+              <Input
+                aria-label="HackerOne program handle"
+                placeholder="program-handle"
+                value={loadHandle}
+                onChange={(e) => setLoadHandle(e.target.value)}
+                className="max-w-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={loadBusy}
+                onClick={() => void loadFromHackerOne()}
+              >
+                {loadBusy ? "Loading…" : "Load from HackerOne"}
+              </Button>
+            </div>
+            {loadError && (
+              <p role="alert" className="text-destructive text-sm">
+                {loadError}
+              </p>
+            )}
+          </CardContent>
+        )}
+      </Card>
+      <Card className="gap-0 py-0">
+        <Toolbar>
+          <SearchBox label="Search bugs" value={search} onChange={setSearch} />
+          <FilterSelect label="State" value={state} onChange={setState} options={BUG_STATES} />
+          <span className="ml-auto text-muted-foreground text-xs tabular-nums">{list.data?.total ?? 0} bugs</span>
+          {editable && (
+            <Button variant="outline" size="sm" onClick={() => setTemplatesOpen(true)}>
+              Templates
+            </Button>
+          )}
+          {editable && (
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <PlusIcon /> New bug
+            </Button>
+          )}
+        </Toolbar>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-16">ID</TableHead>
+              <TableHead>Title</TableHead>
+              <TableHead className="hidden w-40 md:table-cell">Asset</TableHead>
+              <TableHead className="w-28">Severity</TableHead>
+              <TableHead className="w-44">State</TableHead>
+              <TableHead className="hidden w-28 lg:table-cell">Bounty</TableHead>
+              <TableHead className="hidden w-36 lg:table-cell">Updated</TableHead>
+              <TableHead className="w-24 text-right">Details</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {(list.error || !rows.length) && (
+              <TableState
+                cols={8}
+                loading={list.loading}
+                error={list.error}
+                empty={q || state !== ALL ? "No bugs match these filters." : "No bugs recorded yet."}
+              />
+            )}
+            {!list.error &&
+              rows.map((bug) => (
+                <TableRow key={bug.id}>
+                  <TableCell className="text-muted-foreground tabular-nums">#{bug.id}</TableCell>
+                  <TableCell className="max-w-0 whitespace-normal">
+                    <div className="truncate font-medium">{bug.title}</div>
+                    {bug.details && <div className="line-clamp-1 text-muted-foreground text-xs">{bug.details}</div>}
+                  </TableCell>
+                  <TableCell className="hidden max-w-0 truncate md:table-cell">{bug.asset || "—"}</TableCell>
+                  <TableCell>
+                    <StatusBadge domain="severity" value={bug.severity} />
+                  </TableCell>
+                  <TableCell>
+                    {editable ? (
+                      <Select value={bug.state} onValueChange={(v) => void patchState(bug, v)}>
+                        <SelectTrigger size="sm" className="w-40" aria-label={`State of bug ${bug.id}`}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {BUG_STATES.map((s) => (
+                            <SelectItem key={s.value} value={s.value}>
+                              {s.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Badge variant="outline">
+                        {BUG_STATES.find((b) => b.value === bug.state)?.label ?? bug.state}
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className="hidden lg:table-cell">{bug.bounty || "—"}</TableCell>
+                  <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
+                    {collaborationTime(bug.updated_at)}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button variant="outline" size="sm" onClick={() => setSelected(bug)}>
+                      Details
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+          </TableBody>
+        </Table>
+        <TablePagination
+          page={list.page}
+          pageSize={list.pageSize}
+          total={list.data?.total ?? 0}
+          onPageChange={list.setPage}
+          onPageSizeChange={list.setPageSize}
+          pageSizeOptions={[25, 50, 100]}
+        />
+      </Card>
+      {(creating || selected) && (
+        <BugDialog
+          key={selected?.id ?? "new"}
+          engagementId={id}
+          bug={selected}
+          editable={editable}
+          templates={templates}
+          onTemplatesChanged={() => setTemplateRevision((v) => v + 1)}
+          onClose={() => {
+            setCreating(false);
+            setSelected(null);
+          }}
+          onSaved={() => {
+            setCreating(false);
+            setSelected(null);
+            bump();
+          }}
+        />
+      )}
+      {templatesOpen && (
+        <BugTemplatesDialog
+          templates={templates}
+          onClose={() => setTemplatesOpen(false)}
+          onChanged={() => setTemplateRevision((v) => v + 1)}
+        />
+      )}
+    </div>
+  );
+}
+
+function BugDialog({
+  engagementId,
+  bug,
+  editable,
+  templates,
+  onTemplatesChanged,
+  onClose,
+  onSaved,
+}: {
+  engagementId: number;
+  bug: BugRow | null;
+  editable: boolean;
+  templates: BugTemplate[];
+  onTemplatesChanged: () => void;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const cur: BugRow = bug ?? {
+    id: 0,
+    finding_id: null,
+    title: "",
+    asset: "",
+    severity: "low",
+    state: "validating",
+    details: "",
+    hackerone_report_id: "",
+    bounty: "",
+    created_at: "",
+    updated_at: "",
+  };
+  const [title, setTitle] = useState(cur.title);
+  const [asset, setAsset] = useState(cur.asset);
+  const [severity, setSeverity] = useState(cur.severity);
+  const [state, setState] = useState(cur.state);
+  const [details, setDetails] = useState(cur.details);
+  const [reportId, setReportId] = useState(cur.hackerone_report_id);
+  const [bounty, setBounty] = useState(cur.bounty);
+  const [findingId, setFindingId] = useState(cur.finding_id ? String(cur.finding_id) : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [templateName, setTemplateName] = useState("");
+
+  function applyTemplate(id: string) {
+    const t = templates.find((x) => String(x.id) === id);
+    if (!t) return;
+    setTitle(t.title);
+    setAsset(t.asset);
+    setSeverity(t.severity);
+    setState(t.state);
+    setDetails(t.details);
+    setReportId(t.hackerone_report_id);
+    setBounty(t.bounty);
+  }
+
+  async function saveAsTemplate() {
+    const name = templateName.trim();
+    if (!name) return;
+    setBusy(true);
+    setError("");
+    try {
+      await mutation("/bug-templates", "POST", {
+        name,
+        title: title.trim(),
+        asset: asset.trim(),
+        severity,
+        state,
+        details,
+        hackerone_report_id: reportId.trim(),
+        bounty: bounty.trim(),
+      });
+      setTemplateName("");
+      toast.success("Template saved");
+      onTemplatesChanged();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function save() {
+    setBusy(true);
+    setError("");
+    const payload: Record<string, unknown> = {
+      title: title.trim(),
+      asset: asset.trim(),
+      severity,
+      state,
+      details,
+      hackerone_report_id: reportId.trim(),
+      bounty: bounty.trim(),
+      finding_id: findingId.trim() ? Number(findingId) : null,
+    };
+    try {
+      if (bug) await mutation(`${engagementPath(engagementId)}/bugs/${bug.id}`, "PATCH", payload);
+      else await mutation(`${engagementPath(engagementId)}/bugs`, "POST", payload);
+      toast.success(bug ? "Bug updated" : "Bug created");
+      onSaved();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const field = (label: string, node: React.ReactNode) => (
+    <div className="space-y-1.5">
+      <Label>{label}</Label>
+      {node}
+    </div>
+  );
+
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{bug ? `Bug #${bug.id}` : "New bug"}</DialogTitle>
+          <DialogDescription>{bug ? bug.title : "Record a bug for this engagement."}</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          {editable &&
+            templates.length > 0 &&
+            field(
+              "Start from template",
+              <Select onValueChange={applyTemplate}>
+                <SelectTrigger aria-label="Start from template" className="w-full">
+                  <SelectValue placeholder="Choose a template…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {templates.map((t) => (
+                    <SelectItem key={t.id} value={String(t.id)}>
+                      {t.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>,
+            )}
+          {field("Title", <Input value={title} disabled={!editable} onChange={(e) => setTitle(e.target.value)} />)}
+          {field(
+            "Asset",
+            <Input
+              value={asset}
+              disabled={!editable}
+              onChange={(e) => setAsset(e.target.value)}
+              placeholder="host or URL"
+            />,
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            {field(
+              "Severity",
+              <Select value={severity} disabled={!editable} onValueChange={setSeverity}>
+                <SelectTrigger aria-label="Severity" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SEVERITIES.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {statusMeta("severity", s).label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>,
+            )}
+            {field(
+              "State",
+              <Select value={state} disabled={!editable} onValueChange={setState}>
+                <SelectTrigger aria-label="State" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {BUG_STATES.map((s) => (
+                    <SelectItem key={s.value} value={s.value}>
+                      {s.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>,
+            )}
+          </div>
+          {field(
+            "Details",
+            <Textarea value={details} disabled={!editable} onChange={(e) => setDetails(e.target.value)} rows={6} />,
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            {field(
+              "HackerOne report ID",
+              <Input value={reportId} disabled={!editable} onChange={(e) => setReportId(e.target.value)} />,
+            )}
+            {field("Bounty", <Input value={bounty} disabled={!editable} onChange={(e) => setBounty(e.target.value)} />)}
+          </div>
+          {field(
+            "Finding ID (optional)",
+            <Input
+              value={findingId}
+              disabled={!editable}
+              onChange={(e) => setFindingId(e.target.value)}
+              inputMode="numeric"
+            />,
+          )}
+          {editable && (
+            <div className="flex gap-2">
+              <Input
+                aria-label="Template name"
+                placeholder="Save current fields as template…"
+                value={templateName}
+                onChange={(e) => setTemplateName(e.target.value)}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy || !templateName.trim()}
+                onClick={() => void saveAsTemplate()}
+              >
+                Save as template
+              </Button>
+            </div>
+          )}
+          {bug && (
+            <p className="text-muted-foreground text-xs">
+              Created {collaborationTime(bug.created_at)} · Updated {collaborationTime(bug.updated_at)}
+            </p>
+          )}
+          {error && (
+            <p role="alert" className="text-destructive text-sm">
+              {error}
+            </p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Close
+          </Button>
+          {editable && (
+            <Button disabled={busy || !title.trim()} onClick={() => void save()}>
+              {busy ? "Saving…" : "Save"}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function BugTemplatesDialog({
+  templates,
+  onClose,
+  onChanged,
+}: {
+  templates: BugTemplate[];
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [editing, setEditing] = useState<BugTemplate | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const [name, setName] = useState("");
+  const [title, setTitle] = useState("");
+  const [asset, setAsset] = useState("");
+  const [severity, setSeverity] = useState("low");
+  const [state, setState] = useState("validating");
+  const [details, setDetails] = useState("");
+  const [reportId, setReportId] = useState("");
+  const [bounty, setBounty] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  let saveLabel = "Create template";
+  if (editing) saveLabel = "Save changes";
+
+  function load(t: BugTemplate | null) {
+    setEditing(t);
+    const cur: BugTemplate = t ?? {
+      id: 0,
+      name: "",
+      title: "",
+      asset: "",
+      severity: "low",
+      state: "validating",
+      details: "",
+      hackerone_report_id: "",
+      bounty: "",
+      seed: false,
+    };
+    setName(cur.name);
+    setTitle(cur.title);
+    setAsset(cur.asset);
+    setSeverity(cur.severity);
+    setState(cur.state);
+    setDetails(cur.details);
+    setReportId(cur.hackerone_report_id);
+    setBounty(cur.bounty);
+    setError("");
+  }
+
+  async function save() {
+    setBusy(true);
+    setError("");
+    const payload = {
+      name: name.trim(),
+      title: title.trim(),
+      asset: asset.trim(),
+      severity,
+      state,
+      details,
+      hackerone_report_id: reportId.trim(),
+      bounty: bounty.trim(),
+    };
+    try {
+      if (editing) await mutation(`/bug-templates/${editing.id}`, "PATCH", payload);
+      else await mutation("/bug-templates", "POST", payload);
+      toast.success(editing ? "Template updated" : "Template created");
+      load(null);
+      onChanged();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(t: BugTemplate) {
+    try {
+      await mutation(`/bug-templates/${t.id}`, "DELETE");
+      toast.success("Template deleted");
+      if (editing?.id === t.id) load(null);
+      setConfirmDelete(null);
+      onChanged();
+    } catch (cause) {
+      toast.error((cause as Error).message);
+    }
+  }
+
+  const field = (label: string, node: React.ReactNode) => (
+    <div className="space-y-1.5">
+      <Label>{label}</Label>
+      {node}
+    </div>
+  );
+
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Bug templates</DialogTitle>
+          <DialogDescription>
+            Reusable bug presets available in every engagement. Applying a template fills the new-bug form; it does not
+            create a bug.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-2">
+          {templates.length === 0 && <p className="text-muted-foreground text-sm">No templates yet.</p>}
+          {templates.map((t) => (
+            <div key={t.id} className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-2">
+              <span className="font-medium">{t.name}</span>
+              {t.seed && <Badge variant="secondary">starter</Badge>}
+              <span className="text-muted-foreground text-xs">
+                {statusMeta("severity", t.severity).label} ·{" "}
+                {BUG_STATES.find((b) => b.value === t.state)?.label ?? t.state}
+              </span>
+              <span className="ml-auto flex gap-2">
+                <Button variant="outline" size="sm" onClick={() => load(t)}>
+                  Edit
+                </Button>
+                {confirmDelete === t.id ? (
+                  <Button variant="destructive" size="sm" onClick={() => void remove(t)}>
+                    Confirm delete
+                  </Button>
+                ) : (
+                  <Button variant="outline" size="sm" onClick={() => setConfirmDelete(t.id)}>
+                    Delete
+                  </Button>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="space-y-3 border-t pt-3">
+          <p className="font-medium text-sm">{editing ? `Edit “${editing.name}”` : "New template"}</p>
+          {field("Template name", <Input value={name} onChange={(e) => setName(e.target.value)} />)}
+          {field("Title", <Input value={title} onChange={(e) => setTitle(e.target.value)} />)}
+          {field("Asset", <Input value={asset} onChange={(e) => setAsset(e.target.value)} placeholder="host or URL" />)}
+          <div className="grid grid-cols-2 gap-3">
+            {field(
+              "Severity",
+              <Select value={severity} onValueChange={setSeverity}>
+                <SelectTrigger aria-label="Template severity" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SEVERITIES.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {statusMeta("severity", s).label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>,
+            )}
+            {field(
+              "State",
+              <Select value={state} onValueChange={setState}>
+                <SelectTrigger aria-label="Template state" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {BUG_STATES.map((s) => (
+                    <SelectItem key={s.value} value={s.value}>
+                      {s.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>,
+            )}
+          </div>
+          {field("Details", <Textarea value={details} onChange={(e) => setDetails(e.target.value)} rows={6} />)}
+          <div className="grid grid-cols-2 gap-3">
+            {field("HackerOne report ID", <Input value={reportId} onChange={(e) => setReportId(e.target.value)} />)}
+            {field("Bounty", <Input value={bounty} onChange={(e) => setBounty(e.target.value)} />)}
+          </div>
+          {error && (
+            <p role="alert" className="text-destructive text-sm">
+              {error}
+            </p>
+          )}
+        </div>
+        <DialogFooter>
+          {editing && (
+            <Button variant="outline" onClick={() => load(null)}>
+              Cancel edit
+            </Button>
+          )}
+          <Button variant="outline" onClick={onClose}>
+            Close
+          </Button>
+          <Button disabled={busy || !name.trim()} onClick={() => void save()}>
+            {busy ? "Saving…" : saveLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
